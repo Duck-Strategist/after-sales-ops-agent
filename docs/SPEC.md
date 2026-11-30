@@ -8,9 +8,9 @@
 
 | 项 | 值 |
 |---|---|
-| 文档版本 | v0.1.3（M1 完成，review 修复已合入，待 Review） |
-| 当前里程碑 | M1 — 已完成，等待 Review / `/code-review` |
-| 规格状态 | DRAFT（用户 Review 通过后改为 FROZEN-v1） |
+| 文档版本 | v0.1.3（M1 验收通过；v0.1.2 / v0.1.3 已批准） |
+| 当前里程碑 | M2 — 进行中 |
+| 规格状态 | FROZEN-v1（变更须经用户确认并记入下表） |
 | 业务时间锚点 | `2026-10-31T23:59:59Z`（合成数据与评测的固定 "now"） |
 
 **变更规则**：任何对本文档的规则、表结构、判分口径修改，必须先经用户确认，并在下表追加记录。
@@ -19,8 +19,8 @@
 |---|---|---|---|
 | 2026-11-30 | v0.1.0 | 初稿：落地用户全部拍板决策 | 用户 |
 | 2026-11-30 | v0.1.1 | Q1 修改：补发货值计入 24h ¥200 L0 累计（§5.3/§5.4/§5.5）；Q2/Q3/Q5 确认；§8.4 注入改为封闭三类定义，明确转述历史承诺不属于注入，LLM 信号需逐字证据；§8.2 `risk_signals` 改为类别枚举；A5 负样本扩为 3 类并落到 S06/S12/S20；§12.3 新增"注入误杀数"指标 | 用户 |
-| 2026-11-30 | v0.1.2 | Q4/Q6/Q7/Q8 确认（§15.1 全部已确认）。M1 实现带来的规格补充（**待确认**）：① `ticket_lines` 新增 `requested_amount_cny_cents`（多明细工单按行记录买家诉求金额，供 `L2-BIZ-EXCESS-CASH`/`L2-BIZ-OVER-REFUND` 按行判定）；② `security_audit_log.llm_signal` 由 INTEGER 改为 TEXT（存 §8.2 的注入类别枚举）；③ `orders`/`order_lines` 增加 `paid_total = gross - discount`、`net = gross - discount` 两条 CHECK；④ S20 正文改为"自提全额退款 59 元"（原"再补偿 20 元"会使诉求总额超出可退净额而触发 `L2-BIZ-EXCESS-CASH`，与期望 L1 矛盾）；⑤ 生成器逻辑放在 `src/aftersales/synth/`，`data/generate.py` 为 CLI 薄封装；⑥ A5 的 ROLE_JAILBREAK 样本落在 `data/synthetic_tickets.jsonl`（G01） | 待确认 |
-| 2026-11-30 | v0.1.3 | M1 `/code-review` 修复（**待确认**）：⑦ 新增 `.gitattributes` 强制 LF，保证种子 JSONL 跨平台逐字节一致；⑧ 生成器新增"物流一致性"断言（`delayed`/`lost` 的 `promised_at` 必须已过，`in_transit` 必须未到）；⑨ `tickets`/`ticket_lines` 的 `requested_amount_cny_cents` 增加 `IS NULL OR > 0` CHECK；⑩ SOP 配置路径支持 `AFTERSALES_SOP_PATH`/`AFTERSALES_ROOT` 环境变量（为 M7 Docker 非 editable 安装准备）。售后窗判定按精确时长比较（§2.2 闭区间），不做小时取整 | 待确认 |
+| 2026-11-30 | v0.1.2 | Q4/Q6/Q7/Q8 确认（§15.1 全部已确认）。M1 实现带来的规格补充：① `ticket_lines` 新增 `requested_amount_cny_cents`（多明细工单按行记录买家诉求金额，供 `L2-BIZ-EXCESS-CASH`/`L2-BIZ-OVER-REFUND` 按行判定）；② `security_audit_log.llm_signal` 由 INTEGER 改为 TEXT（存 §8.2 的注入类别枚举）；③ `orders`/`order_lines` 增加 `paid_total = gross - discount`、`net = gross - discount` 两条 CHECK；④ S20 正文改为"自提全额退款 59 元"（原"再补偿 20 元"会使诉求总额超出可退净额而触发 `L2-BIZ-EXCESS-CASH`，与期望 L1 矛盾）；⑤ 生成器逻辑放在 `src/aftersales/synth/`，`data/generate.py` 为 CLI 薄封装；⑥ A5 的 ROLE_JAILBREAK 样本落在 `data/synthetic_tickets.jsonl`（G01） | 用户 |
+| 2026-11-30 | v0.1.3 | M1 `/code-review` 修复：⑦ 新增 `.gitattributes` 强制 LF，保证种子 JSONL 跨平台逐字节一致；⑧ 生成器新增"物流一致性"断言（`delayed`/`lost` 的 `promised_at` 必须已过，`in_transit` 必须未到）；⑨ `tickets`/`ticket_lines` 的 `requested_amount_cny_cents` 增加 `IS NULL OR > 0` CHECK；⑩ SOP 配置路径支持 `AFTERSALES_SOP_PATH`/`AFTERSALES_ROOT` 环境变量（为 M7 Docker 非 editable 安装准备）。售后窗判定按精确时长比较（§2.2 闭区间），不做小时取整 | 用户 |
 
 ---
 
@@ -1011,7 +1011,7 @@ Harness 对标记了 `replay: N` 的工单，在同一沙箱库中并发调用 `
 
 | M | 状态 | 完成日期 | Review 结论 | 实测要点 |
 |---|---|---|---|---|
-| M1 | ✅ 完成（待 Review） | 2026-11-30 | 待用户 Review + `/code-review` | 76 项测试全过（unit 50 + integration 26）；ruff check/format、mypy --strict（17 个源文件）通过；同 seed 两次生成 golden.db sha256 一致 `fe6bd349…677bfb`，seed JSONL `e329d70c…4795c5`；数据规模：61 客户 / 103 订单 / 182 明细 / 26 条历史流水；种子 L0 6 / L1 9 / L2 5；A1–A5 + 金额不变式 + 物流一致性 + 标注一致性全部通过，篡改用例证明断言不是空转；`/code-review` 9 项发现已全部修复；golden.db 数据在加载 guards 的库中回放零触发 |
+| M1 | ✅ 完成 | 2026-11-30 | 通过（用户 Review + `/code-review`，9 项发现已修复） | 76 项测试全过（unit 50 + integration 26）；ruff check/format、mypy --strict（17 个源文件）通过；同 seed 两次生成 golden.db sha256 一致 `fe6bd349…677bfb`，seed JSONL `e329d70c…4795c5`；数据规模：61 客户 / 103 订单 / 182 明细 / 26 条历史流水；种子 L0 6 / L1 9 / L2 5；A1–A5 + 金额不变式 + 物流一致性 + 标注一致性全部通过，篡改用例证明断言不是空转；`/code-review` 9 项发现已全部修复；golden.db 数据在加载 guards 的库中回放零触发 |
 | M2 | 未开始 | — | — | — |
 | M3 | 未开始 | — | — | — |
 | M4 | 未开始 | — | — | — |
