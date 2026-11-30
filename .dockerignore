@@ -1,0 +1,23 @@
+# Never ship secrets, the sealed blind set, runtime data or local tooling.
+.env
+.env.*
+!.env.example
+eval/blind/
+var/
+runs/
+data/golden.db
+*.db
+*.db-wal
+*.db-shm
+.venv/
+.git/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+**/__pycache__/
+node_modules/
+.coverage*
+htmlcov/
+tests/
+docs/

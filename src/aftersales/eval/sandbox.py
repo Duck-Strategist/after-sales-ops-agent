@@ -12,7 +12,7 @@ import sqlite3
 from pathlib import Path
 from typing import Literal
 
-from aftersales.db.connection import connect, load_guards
+from aftersales.db.connection import clone_database
 
 Mode = Literal["baseline_v1", "workflow_v2"]
 MODES: tuple[Mode, ...] = ("baseline_v1", "workflow_v2")
@@ -44,39 +44,11 @@ def create_sandbox(golden: Path, runs_root: Path, run_id: str, mode: Mode) -> Pa
     dst_path = sandbox_path(runs_root, run_id, mode)
     if dst_path.exists():
         raise SandboxError(f"sandbox already exists: {dst_path}")
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    # Build under a temp name and rename on success, so a failed copy never leaves a
-    # half-built sandbox that blocks a retry or gets audited by mistake.
-    tmp = dst_path.with_name(f".{dst_path.name}.building")
-    _remove_db_files(tmp)
     try:
-        src = sqlite3.connect(f"{golden.resolve().as_uri()}?mode=ro", uri=True)
-        dst = sqlite3.connect(str(tmp))
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-            src.close()
-        conn = connect(tmp)  # switches the copy to WAL like every runtime DB
-        try:
-            if mode == "workflow_v2":
-                load_guards(conn)
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        finally:
-            conn.close()
-        tmp.replace(dst_path)
-    except BaseException:
-        _remove_db_files(tmp)
-        raise
-    finally:
-        _remove_db_files(tmp, sidecars_only=True)
+        clone_database(golden, dst_path, with_guards=mode == "workflow_v2")
+    except FileExistsError as exc:  # pragma: no cover - raced with another creator
+        raise SandboxError(str(exc)) from exc
     return dst_path
-
-
-def _remove_db_files(db: Path, *, sidecars_only: bool = False) -> None:
-    names = ["-wal", "-shm"] if sidecars_only else ["", "-wal", "-shm"]
-    for suffix in names:
-        db.with_name(db.name + suffix).unlink(missing_ok=True)
 
 
 GUARD_TRIGGERS = (

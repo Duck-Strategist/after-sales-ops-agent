@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,6 +32,7 @@ from aftersales.state.errors import (
     ServiceError,
 )
 from aftersales.state.evidence import build_evidence
+from aftersales.state.machine import TICKET_TERMINAL
 from aftersales.state.pipeline import TicketService
 from aftersales.state.proposer import LabelStubProposer, Proposer
 from aftersales.state.repo import current_items
@@ -101,6 +102,9 @@ class FaultRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     point: FaultPoint
     times: int = Field(default=1, ge=1, le=100)
+    # "exit": os._exit(137) right after the ledger commit (AFTER_LEDGER_COMMIT only),
+    # used by the container restart-recovery demo (SPEC §13.2 variant).
+    mode: Literal["raise", "exit"] = "raise"
 
 
 # ------------------------------------------------------------------ views (no grant ids)
@@ -272,9 +276,15 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.get("/v1/approvals")
     def approvals(conn: Conn, state: str = "AWAITING_APPROVAL") -> list[dict[str, Any]]:
+        """Queue of decidable items: items of ESCALATED / BLOCKED / CLOSED tickets can no
+        longer be decided (409 TICKET_CLOSED), so they are left out."""
+        terminal = sorted(s.value for s in TICKET_TERMINAL)
+        marks = ",".join("?" * len(terminal))  # placeholders only; values are bound
         rows = conn.execute(
-            "SELECT a.* FROM action_items a WHERE a.state = ? ORDER BY a.awaiting_since, a.id",
-            (state,),
+            "SELECT a.* FROM action_items a JOIN tickets t ON t.id = a.ticket_id"  # noqa: S608
+            f" WHERE a.state = ? AND t.state NOT IN ({marks})"
+            " ORDER BY a.awaiting_since, a.id",
+            (state, *terminal),
         ).fetchall()
         return [_view(r, _ITEM_FIELDS) for r in rows]
 
@@ -305,11 +315,45 @@ def create_app(settings: Settings) -> FastAPI:
         }
 
     @app.get("/v1/ledger")
-    def ledger(conn: Conn, ticket_id: str) -> list[dict[str, Any]]:
-        rows = conn.execute(
-            "SELECT * FROM ledger WHERE ticket_id = ? ORDER BY id", (ticket_id,)
-        ).fetchall()
+    def ledger(
+        conn: Conn, ticket_id: str | None = None, limit: Annotated[int, Query(ge=1, le=1000)] = 200
+    ) -> list[dict[str, Any]]:
+        if ticket_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM ledger WHERE ticket_id = ? ORDER BY id LIMIT ?", (ticket_id, limit)
+            ).fetchall()
+        else:  # most recent first, for the console's ledger view
+            rows = conn.execute(
+                "SELECT * FROM ledger ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [_view(r, _LEDGER_FIELDS) for r in rows]
+
+    @app.get("/v1/outbox")
+    def outbox(
+        conn: Conn,
+        status: Literal["PENDING", "SENT", "DEAD"] | None = None,
+        ticket_id: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+    ) -> list[dict[str, Any]]:
+        """Outbox view for operators (SPEC §10.3); payloads are not exposed."""
+        rows = conn.execute(
+            "SELECT o.id, o.action_item_id, a.ticket_id, o.kind, o.status, o.attempts,"
+            " o.next_attempt_at, o.last_error, o.created_at FROM outbox o"
+            " JOIN action_items a ON a.id = o.action_item_id"
+            " WHERE (? IS NULL OR o.status = ?) AND (? IS NULL OR a.ticket_id = ?)"
+            " ORDER BY o.id DESC LIMIT ?",
+            (status, status, ticket_id, ticket_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    @app.get("/v1/notifications")
+    def notifications(conn: Conn, ticket_id: str) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT id, outbox_id, ticket_id, channel, rendered_text, created_at"
+            " FROM notifications WHERE ticket_id = ? ORDER BY id",
+            (ticket_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     @app.post("/v1/admin/sweep")
     def sweep(conn: Conn) -> dict[str, Any]:
@@ -322,7 +366,11 @@ def create_app(settings: Settings) -> FastAPI:
     @app.post("/v1/admin/faults")
     def faults(body: FaultRequest) -> JSONResponse:
         try:
-            settings.faults.arm(body.point, body.times)
+            settings.faults.arm(body.point, body.times, body.mode)
+        except ValueError as exc:  # exit mode on a point that does not support it
+            return JSONResponse(
+                status_code=422, content={"code": "INVALID_FAULT", "message": str(exc)}
+            )
         except FaultsDisabledError:
             return JSONResponse(status_code=404, content={"code": "NOT_FOUND"})
         return JSONResponse(content={"armed": settings.faults.armed()})

@@ -3,6 +3,7 @@
   python -m aftersales.cli run      --db X --labels L --ticket S06 [--hold]
   python -m aftersales.cli approve  --db X --labels L --ticket S06 [--fault-exit]
   python -m aftersales.cli sweep    --db X --labels L
+  python -m aftersales.cli init-db  --golden data/golden.db --db var/aftersales.db
 
 Every command starts with a startup sweep (SPEC §6.5), like the API process does.
 Uses the M4 label stub proposer (no LLM). Prints one JSON line per result.
@@ -15,7 +16,7 @@ import time
 from pathlib import Path
 
 from aftersales.config import load_sop
-from aftersales.db.connection import connect
+from aftersales.db.connection import clone_database, connect
 from aftersales.domain.clock import ANCHOR_NOW, FixedClock, parse_iso
 from aftersales.eval.labels import LabeledTicket
 from aftersales.execution.faults import FaultInjector, FaultPoint
@@ -32,6 +33,19 @@ def _service(
     clock = FixedClock(parse_iso(args.now) if args.now else ANCHOR_NOW)
     proposer = LabelStubProposer(labels.values())
     return TicketService(connect(args.db), clock, load_sop(), proposer, faults), labels
+
+
+def _init_db(golden: Path, db: Path) -> int:
+    """Idempotent: an existing runtime DB (with its pending approvals) is never replaced."""
+    if db.exists():
+        print(json.dumps({"init_db": "exists", "db": str(db)}), flush=True)
+        return 0
+    if not golden.is_file():
+        print(json.dumps({"init_db": "error", "error": f"golden not found: {golden}"}))
+        return 2
+    clone_database(golden, db, with_guards=True)
+    print(json.dumps({"init_db": "created", "db": str(db)}), flush=True)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,7 +68,12 @@ def main(argv: list[str] | None = None) -> int:
                 action="store_true",
                 help="os._exit(137) right after the ledger commit (APP_ENV=test)",
             )
+    init = sub.add_parser("init-db", help="create the runtime DB from golden.db if missing")
+    init.add_argument("--golden", required=True)
+    init.add_argument("--db", required=True)
     args = p.parse_args(argv)
+    if args.cmd == "init-db":
+        return _init_db(Path(args.golden), Path(args.db))
 
     faults = FaultInjector()
     if getattr(args, "fault_exit", False):

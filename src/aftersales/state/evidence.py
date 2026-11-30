@@ -42,6 +42,8 @@ def build_evidence(
         left = window_h * 3600 - f.elapsed_seconds_since_delivery
         window["seconds_left"] = left
         window["within_window"] = left >= 0
+        # whole hours left (>= 0) or exceeded (< 0), truncated toward zero, no floats
+        window["hours_left"] = left // 3600 if left >= 0 else -((-left) // 3600)
 
     proposal_row = conn.execute(
         "SELECT raw_json FROM proposals WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 1",
@@ -87,6 +89,39 @@ def build_evidence(
             }
         )
 
+    order_row = conn.execute(
+        "SELECT orig_gross_cents, orig_discount_cents, order_gross_cny_cents,"
+        " order_discount_cny_cents, created_at FROM orders WHERE id = ?",
+        (f.order.order_id,),
+    ).fetchone()
+    raw_lines = {
+        r["id"]: r
+        for r in conn.execute(
+            "SELECT id, sku, qty, orig_gross_cents, line_gross_cny_cents,"
+            " line_discount_cny_cents FROM order_lines WHERE order_id = ?",
+            (f.order.order_id,),
+        ).fetchall()
+    }
+    lines = []
+    for ln in f.lines:
+        raw = raw_lines[ln.order_line_id]
+        lines.append(
+            {
+                **ln.model_dump(mode="json"),
+                "sku": raw["sku"],
+                "qty": raw["qty"],
+                "orig_gross_cents": raw["orig_gross_cents"],
+                "line_gross_cny_cents": raw["line_gross_cny_cents"],
+                "line_discount_cny_cents": raw["line_discount_cny_cents"],
+            }
+        )
+    gated = conn.execute(
+        "SELECT payload_json FROM ticket_events WHERE ticket_id = ? AND to_state = 'GATED'"
+        " ORDER BY id DESC LIMIT 1",
+        (ticket_id,),
+    ).fetchone()
+    ticket_rules = json.loads(gated[0]).get("ticket_rules", []) if gated else []
+
     events = [
         dict(r)
         for r in conn.execute(
@@ -118,9 +153,15 @@ def build_evidence(
             "status": f.order.status.value,
             "currency": f.order.currency.value,
             "fx_rate_micro": f.order.fx_rate_micro,
+            "orig_gross_cents": order_row["orig_gross_cents"],
+            "orig_discount_cents": order_row["orig_discount_cents"],
+            "order_gross_cny_cents": order_row["order_gross_cny_cents"],
+            "order_discount_cny_cents": order_row["order_discount_cny_cents"],
             "paid_total_cny_cents": f.order.paid_total_cny_cents,
+            "created_at": order_row["created_at"],
+            "delivered_at": f.order.delivered_at,
         },
-        "lines": [ln.model_dump(mode="json") for ln in f.lines],
+        "lines": lines,
         "logistics": f.logistics.model_dump(mode="json"),
         "customer": {
             **f.customer.model_dump(mode="json"),
@@ -131,6 +172,10 @@ def build_evidence(
         "model_suggestion": {
             "label": "模型建议（无执行效力）",
             "proposal": proposal,
+        },
+        "gate_conclusion": {
+            "security_blocked": bool(ticket["security_blocked"]),
+            "ticket_rules": _rule_entries(json.dumps(ticket_rules)),
         },
         "items": items,
         "untrusted_text": {

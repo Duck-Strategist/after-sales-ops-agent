@@ -115,12 +115,12 @@ def test_sandboxes_copy_golden_readonly_and_only_v2_gets_guards(
 def test_failed_sandbox_build_leaves_nothing_behind(
     generated: GenerationResult, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import aftersales.eval.sandbox as sb
+    import aftersales.db.connection as dbc
 
     def broken_guards(conn: sqlite3.Connection) -> None:
         raise sqlite3.OperationalError("disk I/O error")
 
-    monkeypatch.setattr(sb, "load_guards", broken_guards)
+    monkeypatch.setattr(dbc, "load_guards", broken_guards)
     root = tmp_path / "runs"
     with pytest.raises(sqlite3.OperationalError):
         create_sandbox(generated.db_path, root, "r", "workflow_v2")

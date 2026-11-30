@@ -35,7 +35,7 @@ build-backend = "hatchling.build"
 packages = ["src/aftersales"]
 
 [tool.uv]
-default-groups = ["dev"]
+default-groups = ["dev", "ui"]
 
 [tool.ruff]
 line-length = 100
@@ -64,4 +64,5 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers --disable-socket --allow-hosts=127.0.0.1,::1 --allow-unix-socket"
 markers = [
   "smoke: real LLM API smoke tests (opt-in via RUN_SMOKE=1)",
+  "docker: builds and runs the Docker Compose stack (opt-in via RUN_DOCKER=1)",
 ]

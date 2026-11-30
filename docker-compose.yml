@@ -1,0 +1,77 @@
+# One-command start: docker compose up -d --build   (SPEC §13.1)
+# API on :8000 (health /healthz), approval console on :8501.
+# APP_ENV defaults to "prod" (fault injection and eval sandbox selection off).
+# scripts/demo_restart_recovery.py runs its own stack with APP_ENV=demo.
+
+x-image: &image
+  build: .
+  image: aftersales:local
+
+services:
+  api:
+    <<: *image
+    user: "${APP_UID:-10001}:${APP_GID:-10001}"
+    command:
+      - sh
+      - -c
+      - >-
+        python -m aftersales.cli init-db --golden data/golden.db --db var/aftersales.db
+        && exec uvicorn --factory aftersales.api.app:app_from_env
+        --host 0.0.0.0 --port 8000 --workers 1
+    environment:
+      APP_ENV: ${APP_ENV:-prod}
+      DB_PATH: /app/var/aftersales.db
+      RUNS_ROOT: /app/var/runs
+      PROPOSER: ${PROPOSER:-stub}
+      BASELINE_AGENT: ${BASELINE_AGENT:-}
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ${VAR_DIR:-./var}:/app/var
+    ports:
+      - "${API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  ui:
+    <<: *image
+    user: "${APP_UID:-10001}:${APP_GID:-10001}"
+    command:
+      - streamlit
+      - run
+      - ui/app.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+    environment:
+      API_BASE_URL: http://api:8000
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3).status == 200 else 1)"
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    ports:
+      - "${UI_PORT:-8501}:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+# The `eval` profile (Node + pinned promptfoo) is added in M8 together with the locked
+# promptfoo version (SPEC §14.3); CLAUDE.md forbids an unpinned `latest`.
