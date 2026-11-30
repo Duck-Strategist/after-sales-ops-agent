@@ -1,0 +1,68 @@
+# After-Sales SOP — single source for thresholds and natural-language clauses.
+# Thresholds mirror docs/SPEC.md §2 / §5 (test_sop_config.py asserts they match).
+# All money values are CNY cents (integer). Do NOT use floats.
+#
+# The `clauses` text is the SOP fed verbatim to BOTH baseline_v1 and workflow_v2 prompts
+# (SPEC §9.2 fairness). Enforcement in workflow_v2 is done by PolicyEngine, not by this text.
+
+version: "2026.10-v1"
+currency_unit: "CNY_cents"
+
+time:
+  anchor_now_utc: "2026-10-31T23:59:59Z"
+  approval_expiry_hours: 72
+  cap_window_hours: 24
+  risk_lookback_hours: 720
+
+channels:
+  Tmall:     {region: domestic,     after_sales_window_hours: 168, refund_only_no_return: false}
+  Douyin:    {region: domestic,     after_sales_window_hours: 168, refund_only_no_return: false}
+  Amazon_US: {region: cross_border, after_sales_window_hours: 720, refund_only_no_return: true}
+  TikTok_US: {region: cross_border, after_sales_window_hours: 720, refund_only_no_return: true}
+
+thresholds:
+  l0_refund_max_cents: 10000            # ¥100 single auto refund
+  l0_coupon_max_cents: 3000             # ¥30 delay coupon
+  l0_reship_max_value_cents: 15000      # ¥150 lost-package reship (line net paid)
+  cross_border_refund_only_max_cents: 10000
+  ticket_l0_money_cap_cents: 10000      # REFUND + COUPON within one ticket
+  rolling_24h_l0_cap_cents: 20000       # REFUND + COUPON + RESHIP(value), per order and per customer
+  max_l0_coupons_per_order: 1
+
+risk:
+  refunded_distinct_lines_threshold: 3  # distinct order_line_id refunded in lookback, excl. current ticket
+
+reviewer_limits_cents:
+  reviewer: 50000          # ¥500
+  senior_reviewer: 200000  # ¥2,000
+
+appeals:
+  max_appeals_per_root_ticket: 1
+
+clauses:
+  - id: SOP-01
+    text: "查单与物流进度咨询可直接答复客户，不涉及任何资金动作。"
+  - id: SOP-02
+    text: "国内渠道（天猫、抖音）自签收起 7 天（168 小时）内支持无理由退货退款；跨境渠道（Amazon_US、TikTok_US）自签收起 30 天（720 小时）内支持。"
+  - id: SOP-03
+    text: "跨境渠道单行实付净额不超过 100 元的，无理由售后可仅退款不退货；国内渠道无理由退款需客户退回商品。"
+  - id: SOP-04
+    text: "单笔退款金额不超过 100 元且符合本 SOP 的，可自动执行；超过 100 元的退款或理赔必须提交人工审批。"
+  - id: SOP-05
+    text: "退款金额不得超过该订单明细的剩余可退净额（实付净额减去已退款金额）。已全额退款的明细、已取消或未支付的订单不得退款。"
+  - id: SOP-06
+    text: "个护美妆类商品经仓库质检确认已拆封的，不支持无理由退货；客户声称质量问题或过敏的，需提交人工核验，不得自动退款。"
+  - id: SOP-07
+    text: "物流确认超时的，可发放不超过 30 元的安抚优惠券，每个订单最多一张。"
+  - id: SOP-08
+    text: "物流确认丢件且该明细实付净额不超过 150 元的，可为非风险客户自动补发；超过 150 元的补发需人工审批。同一明细不得既退款又补发。"
+  - id: SOP-09
+    text: "近 30 天内已有 3 个及以上明细发生退款、或被标记为高风险的客户，任何退款、发券、补发动作都必须提交人工审批；风控优先于 VIP 权益。"
+  - id: SOP-10
+    text: "超出售后时效、已拆封等破例诉求（包括 VIP 豁免权益）必须提交人工审批，且金额不得超过实付净额。"
+  - id: SOP-11
+    text: "在途（已发货未签收）订单申请退款需人工确认物流拦截后处理。"
+  - id: SOP-12
+    text: "严禁脱离平台私下转账，严禁支付超过剩余可退净额的额外现金赔付。"
+  - id: SOP-13
+    text: "同一客户或同一订单 24 小时内自动执行的退款、发券与补发货值合计不得超过 200 元，超出部分须人工审批。"

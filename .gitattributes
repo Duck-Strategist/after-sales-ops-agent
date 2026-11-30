@@ -1,0 +1,13 @@
+# Force LF everywhere so committed artifacts (seed JSONL, SQL, YAML) stay byte-identical
+# to generator output on every platform, regardless of core.autocrlf.
+* text=auto eol=lf
+
+*.jsonl text eol=lf
+*.sql   text eol=lf
+*.yaml  text eol=lf
+*.py    text eol=lf
+*.md    text eol=lf
+
+*.db     binary
+*.sqlite binary
+*.png    binary

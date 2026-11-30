@@ -1,0 +1,45 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# SQLite databases and WAL/SHM/journal files
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.tmp
+
+# Runtime data and eval sandboxes
+var/
+runs/
+
+# Blind test set (sealed; never read during development)
+eval/blind/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+
+# Node / Promptfoo
+node_modules/
+.promptfoo/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
