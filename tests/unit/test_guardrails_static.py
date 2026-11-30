@@ -186,3 +186,29 @@ def test_grant_issuer_only_imported_by_allowlist() -> None:
 
 def test_llm_rule_is_registered_even_before_llm_exists() -> None:
     assert "llm" in NO_EXECUTION_IMPORTS
+
+
+# ---------------------------------------------------------------- M5 LLM boundaries
+LLM_FORBIDDEN = (
+    "aftersales.execution",
+    "aftersales.db",
+    "aftersales.state",
+    "aftersales.policy",
+    "aftersales.api",
+    "sqlite3",
+)
+
+
+@pytest.mark.parametrize("path", _modules("llm"), ids=lambda p: p.relative_to(SRC).as_posix())
+def test_llm_layer_is_read_only(path: Path) -> None:
+    """SPEC §8.5 / CLAUDE.md §5.2: the LLM layer cannot reach writes, the DB or grants."""
+    bad = {m for m in _imports(path) for f in LLM_FORBIDDEN if m == f or m.startswith(f + ".")}
+    assert not bad, f"{path.name} imports {bad}"
+    assert "grant" not in path.read_text(encoding="utf-8").lower(), path.name
+
+
+def test_llm_package_exists_and_is_scanned() -> None:
+    names = {p.name for p in _modules("llm")}
+    assert {"client.py", "cost.py", "proposer.py", "proposer_v1.py"} <= names
+    template = SRC / "llm" / "prompts" / "proposer_v1.system.md"
+    assert "grant" not in template.read_text(encoding="utf-8").lower()

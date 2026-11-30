@@ -1,0 +1,19 @@
+# LLM 单价（SPEC §8.1）。2026-11-30 对照 DeepSeek 官方中文价格页核实：
+#   https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
+# 单位：cny_micros / 百万 tokens（= 元/百万tokens × 1e6），全部为整数，禁止 float。
+# 官方价格分高峰 / 空闲两档（空闲 = 高峰的一半；高峰为北京时间工作日 9-12、14-18 点）。
+# 计费时段取决于真实调用时刻，而业务时钟是注入的固定锚点，二者无关；
+# 为避免低估成本，成本一律按高峰价（上界）记账，off_peak 仅作记录。
+
+[models.deepseek-flash]
+billing_period = "peak"
+
+[models.deepseek-flash.peak]
+input_cache_hit = 40000        # 0.04 元 / 百万 tokens
+input_cache_miss = 2000000     # 2 元 / 百万 tokens
+output = 8000000               # 8 元 / 百万 tokens
+
+[models.deepseek-flash.off_peak]
+input_cache_hit = 20000        # 0.02 元
+input_cache_miss = 1000000     # 1 元
+output = 4000000               # 4 元

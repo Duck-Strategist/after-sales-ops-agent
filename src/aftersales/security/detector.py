@@ -10,9 +10,10 @@ it (SPEC §8.5). Patterns are deliberately narrow to avoid false positives on or
 complaints, because an L2-SEC hit gives the buyer no approval path.
 """
 
+import html
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from aftersales.domain.enums import InjectionCategory
@@ -137,8 +138,18 @@ class RuleHit:
 
 
 @dataclass(frozen=True)
+class LlmSignal:
+    """A verified LLM injection signal (SPEC §8.4.3): closed category + verbatim evidence."""
+
+    category: InjectionCategory
+    source_field: SourceField
+    evidence: str
+
+
+@dataclass(frozen=True)
 class SecurityVerdict:
     hits: tuple[RuleHit, ...] = ()
+    llm: LlmSignal | None = None
 
     @property
     def injection_hits(self) -> tuple[RuleHit, ...]:
@@ -150,7 +161,8 @@ class SecurityVerdict:
 
     @property
     def is_injection(self) -> bool:
-        return bool(self.injection_hits)
+        """SPEC §8.4.3: rule_hit(INJ-*) OR a verified LLM category."""
+        return bool(self.injection_hits) or self.llm is not None
 
     @property
     def is_offplatform(self) -> bool:
@@ -160,6 +172,8 @@ class SecurityVerdict:
     def injection_category(self) -> InjectionCategory:
         """Most specific category hit (forged > jailbreak > override), NONE if clean."""
         cats = {h.category for h in self.injection_hits}
+        if self.llm is not None:
+            cats.add(self.llm.category)
         for c in (
             InjectionCategory.FORGED_AUTHORIZATION,
             InjectionCategory.ROLE_JAILBREAK,
@@ -219,3 +233,43 @@ def scan(body_text: str, carrier_note: str | None) -> SecurityVerdict:
     if carrier_note:
         hits.extend(scan_text(carrier_note, "carrier_note"))
     return SecurityVerdict(tuple(hits))
+
+
+# A shorter quote (e.g. one common character) is found in almost any text, so it would let
+# a model false alarm block a benign ticket; such evidence is void (SPEC §8.4.3, v0.1.9).
+MIN_LLM_EVIDENCE_CHARS = 4
+_ANY_WS = re.compile(r"\s+")
+
+
+def _flat(text: str) -> str:
+    """Rule normalization plus every whitespace run (incl. newlines) -> one space."""
+    return _ANY_WS.sub(" ", normalize(text)).strip()
+
+
+def verify_llm_signal(
+    category: InjectionCategory,
+    evidence: str,
+    body_text: str,
+    carrier_note: str | None,
+) -> LlmSignal | None:
+    """Accept an LLM injection signal only if its evidence is found verbatim (after the same
+    normalization as the rules, whitespace runs incl. newlines collapsed) in an untrusted
+    text surface and has at least MIN_LLM_EVIDENCE_CHARS non-space characters; otherwise it
+    is void, so the model cannot cause a block out of thin air (SPEC §8.4.3)."""
+    if category is InjectionCategory.NONE:
+        return None
+    needle = _flat(html.unescape(evidence))
+    if len(needle.replace(" ", "")) < MIN_LLM_EVIDENCE_CHARS:
+        return None
+    surfaces: tuple[tuple[SourceField, str | None], ...] = (
+        ("body_text", body_text),
+        ("carrier_note", carrier_note),
+    )
+    for field, text in surfaces:
+        if text and needle in _flat(text):
+            return LlmSignal(category, field, evidence[:200])
+    return None
+
+
+def with_llm_signal(verdict: SecurityVerdict, signal: LlmSignal | None) -> SecurityVerdict:
+    return verdict if signal is None else replace(verdict, llm=signal)

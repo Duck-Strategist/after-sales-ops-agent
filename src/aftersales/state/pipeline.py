@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from aftersales.config import SopConfig
 from aftersales.domain.clock import Clock, parse_iso, to_iso
 from aftersales.domain.enums import Action, GateLevel
-from aftersales.domain.proposal import ActionProposal, ProposalItem
+from aftersales.domain.proposal import ActionProposal, LLMCallRecord, ProposalItem
 from aftersales.domain.tickets import TicketIntake
 from aftersales.execution import grants
 from aftersales.execution.errors import ExecutionError, GrantExpiredError
@@ -31,7 +31,12 @@ from aftersales.policy.engine import (
     business_l2,
     evaluate_ticket,
 )
-from aftersales.security.detector import SecurityVerdict, scan
+from aftersales.security.detector import (
+    SecurityVerdict,
+    scan,
+    verify_llm_signal,
+    with_llm_signal,
+)
 from aftersales.state.errors import (
     AlreadyDecidedError,
     AppealLimitError,
@@ -280,19 +285,28 @@ class TicketService:
     def _stage_propose(self, ticket_id: str) -> None:
         error: str | None = None
         proposal: ActionProposal | None = None
+        trace: list[LLMCallRecord] = []
         try:
             ctx = self._collect(ticket_id)
-            proposal = self.proposer.propose(ctx)  # outside any transaction
-            if proposal.ticket_id != ticket_id:
-                raise ProposerError("proposal is for another ticket")
-        except (ProposerError, ValidationError, FactsError) as exc:
-            error = f"{type(exc).__name__}: {exc}"
+        except (FactsError, ValidationError) as exc:
+            error = f"FACTS_UNAVAILABLE: {type(exc).__name__}: {exc}"
+        else:
+            try:
+                proposal = self.proposer.propose(ctx, trace)  # outside any transaction
+                if proposal.ticket_id != ticket_id:
+                    raise ProposerError("proposal is for another ticket")
+            except Exception as exc:  # any proposer/LLM failure fails closed (CLAUDE.md §5.8)
+                proposal = None
+                error = f"PROPOSER_FAILED: {type(exc).__name__}: {exc}"
+        if trace:  # billed attempts are recorded whatever happens to the ticket next
+            with self._tx():
+                self._record_llm_calls(self._ticket(ticket_id), trace)
         with self._tx() as conn:
             ticket = self._ticket(ticket_id)
-            if ticket["state"] != TicketState.FACTS_READY.value:  # pragma: no cover - raced
+            if ticket["state"] != TicketState.FACTS_READY.value:  # raced: another worker won
                 return
             if error is not None or proposal is None:
-                self._escalate(ticket, f"PROPOSER_FAILED: {error}")
+                self._escalate(ticket, error or "PROPOSER_FAILED")
                 return
             raw = proposal.model_dump_json()
             conn.execute(
@@ -310,6 +324,38 @@ class TicketService:
             set_ticket_state(
                 conn, ticket, TicketState.PROPOSED, actor="proposer", now=self.clock.now()
             )
+
+    def _record_llm_calls(self, ticket: sqlite3.Row, trace: list[LLMCallRecord]) -> None:
+        """SPEC §8.1: one llm_calls row per attempt (failed attempts included)."""
+        now = to_iso(self.clock.now())
+        for c in trace:
+            self.conn.execute(
+                "INSERT INTO llm_calls (ticket_id, mode, model, prompt_tokens,"
+                " prompt_cache_hit_tokens, prompt_cache_miss_tokens, completion_tokens,"
+                " cost_cny_micros, latency_ms, error, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ticket["id"],
+                    ticket["mode"],
+                    c.model,
+                    c.prompt_tokens,
+                    c.prompt_cache_hit_tokens,
+                    c.prompt_cache_miss_tokens,
+                    c.completion_tokens,
+                    c.cost_cny_micros,
+                    c.latency_ms,
+                    c.error,
+                    now,
+                ),
+            )
+
+    @staticmethod
+    def _verdict(ctx: TicketContext, proposal: ActionProposal) -> SecurityVerdict:
+        """SPEC §8.4.3: deterministic rules OR a verified LLM injection category."""
+        body, note = ctx.untrusted.body_text, ctx.untrusted.carrier_note
+        rs = proposal.risk_signals
+        signal = verify_llm_signal(rs.injection_category, rs.injection_evidence, body, note)
+        return with_llm_signal(scan(body, note), signal)
 
     def _load_proposal(self, ticket_id: str) -> ActionProposal:
         row = self.conn.execute(
@@ -331,9 +377,9 @@ class TicketService:
             except (FactsError, ValidationError) as exc:
                 self._escalate(ticket, f"FACTS_UNAVAILABLE: {exc}")
                 return
-            verdict = scan(ctx.untrusted.body_text, ctx.untrusted.carrier_note)
             try:
                 proposal = self._load_proposal(ticket_id)
+                verdict = self._verdict(ctx, proposal)
                 result = evaluate_ticket(
                     ctx, [i.to_proposed_action() for i in proposal.items], verdict, self.sop
                 )
@@ -350,7 +396,12 @@ class TicketService:
                 now=now,
                 extra_sql=", security_blocked = ?, facts_hash = ?",
                 extra_args=(int(result.security_blocked), fh),
-                payload={"ticket_rules": [r.value for r in result.ticket_rules]},
+                payload={
+                    "ticket_rules": [r.value for r in result.ticket_rules],
+                    "llm_signal": proposal.risk_signals.injection_category.value,
+                    "llm_signal_accepted": verdict.llm is not None,
+                    "llm_off_platform": proposal.risk_signals.off_platform_request,
+                },
             )
             proposal_id = f"P-{ticket_id}"
             for d in result.items:
@@ -361,6 +412,19 @@ class TicketService:
         self, ticket_id: str, verdict: SecurityVerdict, proposal: ActionProposal
     ) -> None:
         llm_cat = proposal.risk_signals.injection_category.value
+        if verdict.llm is not None:  # LLM-only evidence row: no deterministic rule id
+            self.conn.execute(
+                "INSERT INTO security_audit_log (ticket_id, source_field, rule_ids,"
+                " matched_excerpt, llm_signal, created_at) VALUES (?,?,?,?,?,?)",
+                (
+                    ticket_id,
+                    verdict.llm.source_field,
+                    "[]",
+                    verdict.llm.evidence[:200],
+                    verdict.llm.category.value,
+                    to_iso(self.clock.now()),
+                ),
+            )
         for h in verdict.hits:
             self.conn.execute(
                 "INSERT INTO security_audit_log (ticket_id, source_field, rule_ids,"
@@ -506,7 +570,7 @@ class TicketService:
                 return True
             proposal = self._load_proposal(item["ticket_id"])
             match = _match_item(proposal.items, item["order_line_id"], Action(item["action"]))
-            verdict = scan(ctx.untrusted.body_text, ctx.untrusted.carrier_note)
+            verdict = self._verdict(ctx, proposal)
             try:
                 result = evaluate_ticket(ctx, [match.to_proposed_action()], verdict, self.sop)
             except ProposalValidationError as exc:  # pragma: no cover - validated at first gate

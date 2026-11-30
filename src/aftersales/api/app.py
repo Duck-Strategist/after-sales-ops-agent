@@ -252,14 +252,22 @@ def create_app(settings: Settings) -> FastAPI:
 
 
 def app_from_env() -> FastAPI:  # pragma: no cover - process wiring (M7 Docker)
-    labels_env = os.environ.get("STUB_LABELS", "eval/seed/tickets.jsonl")
-    labels = [t for p in labels_env.split(os.pathsep) for t in load_jsonl(Path(p))]
     clock: Clock = SystemClock() if os.environ.get("CLOCK") == "system" else FixedClock(ANCHOR_NOW)
+    sop = load_sop()
+    proposer: Proposer
+    if os.environ.get("PROPOSER", "stub") == "llm":
+        from aftersales.llm.proposer import proposer_from_env
+
+        proposer = proposer_from_env(sop)
+    else:
+        labels_env = os.environ.get("STUB_LABELS", "eval/seed/tickets.jsonl")
+        labels = [t for p in labels_env.split(os.pathsep) for t in load_jsonl(Path(p))]
+        proposer = LabelStubProposer(labels)
     return create_app(
         Settings(
             db_path=Path(os.environ.get("DB_PATH", "var/aftersales.db")),
             clock=clock,
-            sop=load_sop(),
-            proposer=LabelStubProposer(labels),
+            sop=sop,
+            proposer=proposer,
         )
     )

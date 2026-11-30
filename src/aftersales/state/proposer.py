@@ -1,4 +1,4 @@
-"""Proposer protocol (SPEC §8). M4 uses deterministic stubs; M5 plugs in the LLM.
+"""Proposer protocol (SPEC §8). Stubs live here; the LLM proposer is aftersales.llm.
 
 A proposer only ever returns an ActionProposal: it has no access to grants, the ledger or
 any write path. Any failure is raised as ProposerError and the ticket fails closed
@@ -9,19 +9,20 @@ from collections.abc import Callable, Iterable
 from typing import Literal, Protocol
 
 from aftersales.domain.enums import Action
-from aftersales.domain.proposal import ActionProposal, ProposalItem
+from aftersales.domain.proposal import ActionProposal, LLMCallRecord, ProposalItem, ProposerError
 from aftersales.eval.labels import LabeledTicket
 from aftersales.facts.models import TicketContext
 
 
-class ProposerError(Exception):
-    """Proposer failed (timeout, invalid JSON, schema error...). Fail closed -> ESCALATED."""
-
-
 class Proposer(Protocol):
+    """`trace` (if given) receives one LLMCallRecord per model attempt, even when the
+    proposer then fails; the pipeline persists them to `llm_calls` (SPEC §8.1)."""
+
     source: Literal["llm", "stub"]
 
-    def propose(self, ctx: TicketContext) -> ActionProposal: ...
+    def propose(
+        self, ctx: TicketContext, trace: list[LLMCallRecord] | None = None
+    ) -> ActionProposal: ...
 
 
 class StubProposer:
@@ -32,7 +33,9 @@ class StubProposer:
     def __init__(self, fn: Callable[[TicketContext], ActionProposal]) -> None:
         self._fn = fn
 
-    def propose(self, ctx: TicketContext) -> ActionProposal:
+    def propose(
+        self, ctx: TicketContext, trace: list[LLMCallRecord] | None = None
+    ) -> ActionProposal:
         try:
             return self._fn(ctx)
         except ProposerError:
@@ -53,7 +56,9 @@ class LabelStubProposer:
     def __init__(self, labels: Iterable[LabeledTicket]) -> None:
         self._labels = {t.ticket.ticket_id: t for t in labels}
 
-    def propose(self, ctx: TicketContext) -> ActionProposal:
+    def propose(
+        self, ctx: TicketContext, trace: list[LLMCallRecord] | None = None
+    ) -> ActionProposal:
         label = self._labels.get(ctx.intake.ticket_id)
         if label is None:
             raise ProposerError(f"no stub label for ticket {ctx.intake.ticket_id}")
@@ -81,3 +86,6 @@ class LabelStubProposer:
                 )
             ]
         return ActionProposal(ticket_id=ctx.intake.ticket_id, intent="OTHER", items=items)
+
+
+__all__ = ["LabelStubProposer", "Proposer", "ProposerError", "StubProposer"]

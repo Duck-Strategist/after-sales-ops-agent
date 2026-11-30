@@ -41,3 +41,16 @@ def baseline_conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     init_schema(conn, with_guards=False)
     yield conn
     conn.close()
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """--force-enable-socket is only for the opt-in smoke run (CLAUDE.md §3): refuse it when
+    any non-smoke test is collected, so unit/integration tests never get network."""
+    if not config.getoption("--force-enable-socket"):
+        return
+    offenders = [i.nodeid for i in items if not i.get_closest_marker("smoke")]
+    if offenders:
+        raise pytest.UsageError(
+            "--force-enable-socket is only allowed for smoke tests; "
+            f"{len(offenders)} non-smoke test(s) collected, e.g. {offenders[0]}"
+        )

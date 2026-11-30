@@ -60,3 +60,26 @@ class ActionProposal(BaseModel):
     items: list[ProposalItem] = Field(min_length=1)
     reply_draft: str = Field(default="", max_length=500)
     risk_signals: RiskSignals = Field(default_factory=RiskSignals)
+
+
+class ProposerError(Exception):
+    """Proposer failed (timeout, invalid JSON, schema error...). Fail closed -> ESCALATED."""
+
+
+class LLMCallRecord(BaseModel):
+    """One LLM attempt (SPEC §3.2 `llm_calls`, §8.1 cost split). Persisted by state/.
+
+    Every attempt is recorded, including failed ones (timeout, empty or invalid output), so
+    the cost report covers retries. Costs are integer CNY micros (元 × 1e6), never floats.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: str
+    prompt_tokens: int = Field(ge=0)
+    prompt_cache_hit_tokens: int = Field(ge=0)
+    prompt_cache_miss_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    cost_cny_micros: int = Field(ge=0)
+    latency_ms: int = Field(ge=0)
+    error: str | None = None

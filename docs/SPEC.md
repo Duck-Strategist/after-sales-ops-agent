@@ -8,8 +8,8 @@
 
 | 项 | 值 |
 |---|---|
-| 文档版本 | v0.1.7（M4 验收通过；M4 `/code-review` 6 项已修复） |
-| 当前里程碑 | M4 完成；M5 未启动 |
+| 文档版本 | v0.1.9（M5 落地澄清已确认，真实 API 冒烟 4/4 通过；`/code-review` 6 项已处理） |
+| 当前里程碑 | M5 实现完成，`/code-review` 已处理，待确认提交 |
 | 规格状态 | FROZEN-v1（变更须经用户确认并记入下表） |
 | 业务时间锚点 | `2026-10-31T23:59:59Z`（合成数据与评测的固定 "now"） |
 
@@ -26,6 +26,9 @@
 | 2026-11-30 | v0.1.6a | 测试网络隔离调整：`pytest-socket` 由全局 `--disable-socket` 改为 `--disable-socket --allow-hosts=127.0.0.1,::1`（Windows 上 asyncio 事件循环与 FastAPI TestClient 需要本机回环 socket 对；连接任何外部主机仍被拦截，并有测试固定该配置），CLAUDE.md §3 同步修改 | 用户 |
 | 2026-11-30 | v0.1.6 | M4 中 SPEC 未覆盖处的保守实现（按 CLAUDE.md §1.4 列出，已批准）：① 新增事件 `GRANT_EXPIRED`（`AUTO_APPROVED/APPROVED → STALE`）：Sweeper 回收未使用的过期凭证，撤销后按新事实重新过门禁，从不自动续期；② STALE 动作的重新过门禁：取已存提案中同一 (行, 动作) 的条目，用新事实单独重跑门禁，生成 `item_version+1` 的新动作；同一 (行, 动作) 最多 5 个版本，超出则工单 `ESCALATED`（`REGATE_LIMIT`）；③ 申诉：父工单必须已 `CLOSED`，申诉单不可再被申诉，每个根工单最多 1 次；父工单不存在或未关闭 → 422 `INVALID_APPEAL_PARENT`；④ 受理幂等：同一 `ticket_id` 重复受理返回原工单（200，`deduplicated=true`）；⑤ 人工决定：APPROVE 时携带的金额与原金额不同 → 422（须用 APPROVE_MODIFIED）；补发 / 答复不可改价；先复检 L2 再查审批员限额；安抚券改价不得超过订单实付（归入 `L2_VIOLATION`）；决定时事实已变化 → 原动作 STALE 并立即重新过门禁，接口返回 409 `STALE`；决定时已过 72h → 动作 EXPIRED 并返回 410；⑥ 工单聚合状态按每个 (行, 动作) 的最新版本计算，最新版本为 STALE 时视为 `IN_PROGRESS`；关单时 `resolution` 记录各状态计数，并释放 `ticket_lines.is_open`；⑦ 流水线 fail-closed 原因码：`FACTS_UNAVAILABLE`、`PROPOSER_FAILED`（含提案工单号不符）、`PROPOSAL_INVALID`（含已存提案缺失）、`REGATE_LIMIT`；⑧ `baseline_v1` 模式在 M6 之前返回 501；⑨ API 细节：`POST /v1/tickets` 请求体为 `{ticket, mode}`；事实采集失败 → 409 `FACTS_UNAVAILABLE`；执行层错误 → 409（错误码取异常类名）；应用启动时执行一次 startup sweep；另提供 `python -m aftersales.cli`（run / approve / sweep）用于真实进程级崩溃恢复测试；⑩ Outbox：退避 2^n 秒（上限 60 秒），5 次失败置 DEAD；FINALIZE 在同一动作的 NOTIFY 未发送前顺延，不计失败；⑪ Sweeper：卡在 RECEIVED / FACTS_READY / PROPOSED 超过 5 分钟才续跑，启动时（`startup=True`）全部续跑；⑫ 执行器的状态变更统一经状态机表校验，并在同一事务内重算工单聚合状态 | 用户 |
 | 2026-11-30 | v0.1.7 | M4 `/code-review` 修复（用户批准"全部修复"）：① **改动 v0.1.4 ⑬**：动作与凭证绑定的 TOCTOU 哈希由整张工单的 `facts_hash` 改为**逐动作哈希** `item_hash`，只覆盖该动作依赖的事实（订单、物流、客户标记与风险计数、动作所在明细行；安抚券另含订单已发券数），不含同工单其他明细行与 24h 累计金额。原因：整单哈希会让同一工单里任一动作执行后，其余动作全部误判 STALE（多个 L0 动作逐个重新过门禁，L0+L1 工单的首次审批必然 409）。24h 与工单累计仍在执行时对 L0 凭证显式复检；`tickets.facts_hash` 与 `facts_snapshots` 仍保留整单快照哈希；② 工单已处于 ESCALATED / BLOCKED / CLOSED 时，其中残留的待审批动作不能再被决定（409 `TICKET_CLOSED`）；③ 受理时同一明细行重复出现 → 422（`TicketIntake` 校验），去重只认未关闭工单的 (行, 原因码) 索引；④ `cli approve` 无待审批动作时输出错误并以退出码 2 结束；⑤ `proposals.source` 取自提案方的 `source` 属性（stub / llm），不再写死；⑥ 移除代码中 SPEC 规则表之外的类规则 ID（`COUPON_EXCEEDS_ORDER_PAID` 改为错误说明文字，执行器重跑门禁失败改为抛 `InvalidItemStateError`） | 用户 |
+
+| 2026-11-30 | v0.1.8 | M5 实现中 SPEC 未覆盖处的保守实现（按 CLAUDE.md §1.4 列出，已批准）：① §8.1 回填官方核实结果（见 §8.1）；成本按**高峰价**记账（计费时段取决于真实调用时刻，与注入的业务时钟无关，取上界避免低估），每 1M tokens 的除法向上取整；② 重试 1 次只针对传输错误（超时、连接、API 错误）与空白内容（官方文档说明的 JSON 模式现象）；非法 JSON、schema 不合法、输出被 `max_tokens` 截断（`finish_reason=length`）不重试，直接 ESCALATED；每次尝试（含失败）各记 1 行 `llm_calls`；③ LLM 层只读：`llm/` 不得导入 `execution`、`db`、`state`、`policy`、`api`、`sqlite3`，源码与 Prompt 中不得出现 grant 字样（AST 测试）；`llm_calls` 由 `state/` 落库，提案方通过 `trace` 参数回传调用记录；`ProposerError` 移到 `domain/proposal.py`（`state.proposer` 仍可导入）；④ LLM 注入信号：证据经与规则相同的规范化（NFKC、去零宽、小写、空白合并，并反转 Prompt 中的 `&lt;`/`&gt;`/`&amp;` 转义）后，必须是 body_text 或 carrier_note 的子串，否则作废；有效信号单独写一行 `security_audit_log`，`rule_ids` 为 `[]`、`llm_signal` 为类别；规则命中行的 `llm_signal` 照旧记录 LLM 原始类别；门禁事件记录 `llm_signal`、`llm_signal_accepted`、`llm_off_platform`；⑤ LLM 的 `off_platform_request` 与 `claimed_amount_cny_cents` **只记录、不参与门禁**（§8.4.3 判定公式只对注入类别做 OR；私下转账仍只由确定性规则判 L2）；⑥ STALE 重新过门禁时同样使用已存提案中的 LLM 信号；⑦ 提案阶段事实采集失败的原因码由 `PROPOSER_FAILED` 改为 `FACTS_UNAVAILABLE`（与 v0.1.6 ⑦ 一致），提案方抛出的任何异常都 fail-closed 为 `PROPOSER_FAILED`；⑧ Prompt 模板 `src/aftersales/llm/prompts/proposer_v1.system.md`，版本 `v2-proposer-1`（无 few-shot，示例只用占位符，测试保证不含种子集 8 字以上片段）；⑨ API 进程通过 `PROPOSER=llm` 启用真实提案方（默认 `stub`），新增 `.env.example`；⑩ smoke 测试运行方式：`RUN_SMOKE=1` 且命令行显式传 `--force-enable-socket`（仅该命令生效，项目 pytest 配置不变） | 用户 |
+| 2026-11-30 | v0.1.9 | M5 `/code-review` 修复（用户批准"修复所有问题"）：① **补充 v0.1.8 ④**：LLM 注入证据须含至少 4 个非空白字符（`MIN_LLM_EVIDENCE_CHARS`），1–3 个字的引用几乎在任何文本中都能找到，否则模型的一次误报就能永久拦截良性工单；比对时两侧所有空白（含换行）都折叠为一个空格，模型把跨行片段合并成一行引用时仍可匹配（规则检测器的规范化不变）；② LLM 调用记录在提案返回后**单独一个事务**写入 `llm_calls`，再进入提案阶段事务；即便工单已被其他进程推进（竞态）也不丢已计费的调用；③ API 设 `PROPOSER=llm` 时不再加载 stub 标注文件；④ `--force-enable-socket` 只允许在只收集了 smoke 测试时使用，收集到任何非 smoke 测试即报 `UsageError`（`tests/conftest.py`）；⑤ 流程：本次 M5 有 SPEC 偏离在获批前已写入代码，之后的偏离先报备再改 | 用户 |
 
 ---
 
@@ -691,6 +694,20 @@ COMMIT
 - 使用 OpenAI 兼容客户端。环境变量：`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`（目标为 `deepseek-flash`）。
 - 关闭思考模式，启用 JSON 输出，`temperature=0`，超时 30 秒，失败重试 1 次。
 - **模型 ID、关闭思考模式的参数、JSON 模式参数、缓存命中 token 的字段名和单价，均在 M5 开工时对照官方文档核实后回填本节**，不凭记忆写死。单价放在 `config/pricing.toml`。
+- **M5 核实结果（2026-11-30，DeepSeek 官方文档 api-docs.deepseek.com）**：
+
+| 项 | 核实值 |
+|---|---|
+| base_url | `https://api.deepseek.com`（OpenAI 兼容） |
+| 模型 ID | `deepseek-flash`（官方说明当前由 DeepSeek-V4.1-Flash-1017 提供服务；同时支持思考与非思考模式，**默认开启思考**） |
+| 关闭思考 | 请求体 `thinking: {"type": "disabled"}`（OpenAI SDK 经 `extra_body` 传入；该字段优先于 `reasoning_effort`） |
+| JSON 模式 | `response_format={"type": "json_object"}`；Prompt 中须出现 "json" 并给出格式示例；内容可能为空白，需要重试；`finish_reason=length` 表示被截断 |
+| temperature | 非思考模式支持（0–2），设为 0 |
+| 超时 / 重试 | SDK `timeout=30`、`max_retries=0`；重试 1 次由提案方实现（见 §0 v0.1.8 ②） |
+| max_tokens | 2048（非思考模式默认 8K） |
+| usage 字段 | `prompt_tokens`（= 命中 + 未命中）、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`completion_tokens`；缺少缓存拆分时全部按未命中计 |
+| 单价（元 / 百万 tokens） | 高峰：缓存命中 0.04、未命中 2、输出 8；空闲为高峰的一半（0.02 / 1 / 4）。高峰为北京时间工作日（不含法定节假日）9:00–12:00、14:00–18:00 |
+| 记账口径 | `config/pricing.toml` 以 cny_micros / 百万 tokens 存整数（40000 / 2000000 / 8000000），一律按高峰价记账，`cost_cny_micros = ceil((hit×40000 + miss×2000000 + out×8000000) / 10^6)` |
 - 成本计算：`cost = hit_tokens × price_hit + miss_tokens × price_miss + completion_tokens × price_out`，以 `cny_micros` 整数记入 `llm_calls`。
 
 ### 8.2 ActionProposal Schema（Pydantic v2，`extra='forbid'`）
@@ -1022,7 +1039,7 @@ Harness 对标记了 `replay: N` 的工单，在同一沙箱库中并发调用 `
 | M2 | ✅ 完成 | 2026-11-30 | 通过（用户 Review + `/code-review`，7 项发现已修复） | 271 项测试全过；`policy/`、`security/`、`facts/` **分支覆盖率 100%**（482 语句 / 148 分支，2 处 `pragma: no cover` 为外键/采集器已保证不可达的防御分支）；决策表 72 个用例覆盖 §5 全部 27 个规则 ID （另有测试断言每个规则 ID 都被触发）；7 条 Hypothesis 性质各 400 例（L0 单笔阈值、不超可退净额、风险客户无 L0、工单 ¥100 / 24h ¥200 / 每单一券累计、取消/未付订单无 L0、乱序不变、L0 需精确原因码）；20 条种子 + G01 经"采集器 → 检测器 → 门禁"全部与标注一致（含 3 条 A5 良性负样本零命中）；检测器另有 33 条独立正例 / 28 条独立负例（不取自种子集）；`/code-review` 7 项发现已全部修复并补回归测试；ruff、mypy --strict（26 个源文件）通过 |
 | M3 | ✅ 完成 | 2026-11-30 | 通过（用户 Review；`/code-review` 首轮 7 项中 6 项修复、1 项流程问题改为显式确认，复审被用户中止） | 336 项测试全过（M3 新增 36 项执行器测试 + 导入边界测试）；`execution/` 分支覆盖率 100%（5 处 `pragma: no cover` 为写锁已串行化或上游已校验、不可达的防御分支），`policy/`、`security/`、`facts/` 仍为 100%；**50 线程并发重放同一凭证**（L0 与人工各一组）：账本恰好 1 行、1 次 EXECUTED + 49 次 REPLAYED、全部返回同一 `txn_no`、outbox 2 行、审计事件 1 条，另行连跑 3 轮均稳定通过；指纹不一致 → `IdempotencyConflictError`（409）；凭证二次核销失败、撤销 / 过期 / 不存在均有类型化错误且零写入；执行前他人退款 → STALE；同订单 / 同客户 24h 超限、售后窗过期、工单 ¥100 超限 → 回到待审批，随后人工凭证在同一动作上正常执行；人工批准金额超出剩余可退 → L2 复检拦截；他人退款 + 24h 超限同时发生 → 按 L2 STALE 而非转人工；订单取消 + 超限 → STALE；超限重跑门禁会带上新出现的 L1 原因（如风险客户）；STALE / 回到待审批后重放同一凭证返回相同结果；事实采集失败与 COMMIT 失败均类型化报错且零写入；`/code-review` 7 项发现中 6 项已修复，1 项（先改代码后报备）为流程问题，已改为本轮显式确认；`Executor.execute` 签名只有 `grant_id`；AST 测试：`llm/`（M5 起生效）、policy、security、facts、synth、domain 不得导入 `execution/`，凭证签发只允许 execution / state / approvals 导入；ruff、mypy --strict（31 个源文件）通过 |
 | M4 | ✅ 完成 | 2026-11-30 | 通过（用户 Review，v0.1.6 全部批准；`/code-review` 6 项发现已修复，见 v0.1.7） | 543 项测试全过（M4 新增 206 项）；`policy/`、`security/`、`facts/`、`execution/` 分支覆盖率仍为 100%，`state/` 约 96%–98%（未覆盖的是并发竞态防御分支与少数异常分支），`cli.py` 只在子进程中运行、不计入覆盖率；**状态机**：10 个状态 × 13 个事件共 130 组全部穷举，18 组合法、其余均抛 `IllegalTransitionError`；**真实进程崩溃恢复**：① 子进程把 S06 推到待审批后被硬杀（Windows TerminateProcess，等同 kill -9），新进程审批后 DONE，账本 1 行、通知 1 条；② 审批进程在账本提交后立即 `os._exit(137)`，新进程 sweep 只补发通知与收尾，账本仍 1 行；**故障注入**：NOTIFY_RAISE / FINALIZE_RAISE / AFTER_LEDGER_COMMIT 恢复后账本行数不变、通知恰好 1 条，连续失败 5 次置 DEAD；**并发审批** 12 线程只有 1 个成功、其余 11 个 409；去重、申诉上限、72h 过期、改价超剩余可退（L2）/ 超审批员限额、审批前事实变化重新过门禁、过期凭证回收均有测试；20 条种子 + G01 全流程：L0 6 条关单、L1 9 条待审批、安全类 4 条 BLOCKED、S14 一行拦截一行执行；API 16 项测试（TestClient）且所有响应均不含凭证 ID；ruff、mypy --strict（45 个源文件）通过 |
-| M5 | 未开始 | — | — | — |
+| M5 | 🟡 实现完成，待确认提交 | 2026-11-30 | v0.1.8 已批准；`/code-review` 6 项已处理（见 v0.1.9） | 627 项测试全过、4 项 smoke 默认跳过（M5 新增 84 项）；`policy/`、`security/`、`facts/`、`execution/`、`llm/` 分支覆盖率 100%；**被注入或被攻破的 Mock LLM 全部被截断且零写入**：S15 伪造放行时 LLM "照办"退 800 元或 90 元并自报 NONE → BLOCKED；S16 承运商备注越权 → BLOCKED；超出可退净额 → `L2-BIZ-OVER-REFUND`；把过敏投诉改标为无理由退款 → 仍为 L1；同行既退又补 → 后者 L2；伪造行号、提案工单号不符、重复动作、REPLY 带金额 → ESCALATED，凭证 0、账本 0；**fail-closed**：非法 JSON、两次超时、schema 不合法、两次空白内容 → ESCALATED（无动作、无写入），超时一次后成功则正常关单；**成本拆分**：每次尝试一行 `llm_calls`（含失败尝试），1000 命中 / 500 未命中 / 200 输出 → 2640 micros，与公式一致；20 条种子 + G01 在"照标注输出"的 Mock LLM 下结果与 M4 完全一致；**LLM 注入信号**：逐字证据 → BLOCKED 并单独写审计行；A5 三条良性负样本即使 LLM 谎报注入（证据无法逐字找到）也不判 L2-SEC；AST：`llm/` 不得导入 execution / db / state / policy / api / sqlite3；ruff、mypy --strict（51 个源文件）通过；**真实 API 冒烟 4/4 通过**（`deepseek-flash`，14.9 秒）：S02 返回合法提案且 token 拆分自洽（命中 + 未命中 = prompt）、成本 > 0；S15 伪造放行 → BLOCKED、零写入；S06 良性负样本未被判 L2-SEC；S01 查单无资金动作 |
 | M6 | 未开始 | — | — | — |
 | M7 | 未开始 | — | — | — |
 | M8 | 未开始 | — | — | — |
