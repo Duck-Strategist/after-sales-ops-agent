@@ -61,7 +61,7 @@ packages = ["aftersales"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers --disable-socket --allow-unix-socket"
+addopts = "-ra --strict-markers --disable-socket --allow-hosts=127.0.0.1,::1 --allow-unix-socket"
 markers = [
   "smoke: real LLM API smoke tests (opt-in via RUN_SMOKE=1)",
 ]

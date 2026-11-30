@@ -5,7 +5,7 @@ import socket
 from pathlib import Path
 
 import pytest
-from pytest_socket import SocketBlockedError
+from pytest_socket import SocketBlockedError, SocketConnectBlockedError
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "aftersales"
 MONEY_PATHS = ["domain", "db", "synth", "facts", "policy", "security"]
@@ -39,8 +39,21 @@ def test_no_float_on_money_paths(path: Path) -> None:
 
 
 def test_network_is_disabled() -> None:
-    with pytest.raises(SocketBlockedError):
-        socket.create_connection(("127.0.0.1", 9), timeout=1)
+    """Only loopback is allowed (approved 2026-11-30); any external host is blocked."""
+    for host in ("93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"):
+        with pytest.raises((SocketBlockedError, SocketConnectBlockedError)):
+            socket.create_connection((host, 443), timeout=1)
+
+
+def test_pytest_socket_config_is_loopback_only() -> None:
+    import tomllib
+
+    cfg = tomllib.loads((SRC.parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    opts = cfg["tool"]["pytest"]["ini_options"]["addopts"].split()
+    assert "--disable-socket" in opts
+    allow = [o for o in opts if o.startswith("--allow-hosts=")]
+    assert allow == ["--allow-hosts=127.0.0.1,::1"]
+    assert not any("enable_socket" in m for m in cfg["tool"]["pytest"]["ini_options"]["markers"])
 
 
 def test_gitattributes_forces_lf_for_committed_artifacts() -> None:

@@ -37,6 +37,7 @@ from aftersales.execution.errors import (
     GrantRevokedError,
     InvalidItemStateError,
 )
+from aftersales.execution.faults import NO_FAULTS, FaultInjector, FaultPoint
 from aftersales.execution.grants import Grant
 from aftersales.facts.collector import FactsCollector, FactsError, load_ticket_intake
 from aftersales.facts.models import TicketContext
@@ -48,6 +49,8 @@ from aftersales.policy.engine import (
 )
 from aftersales.policy.rules import Rule
 from aftersales.security.detector import SecurityVerdict
+from aftersales.state.machine import ItemEvent
+from aftersales.state.repo import ConcurrentModificationError, transition_item
 
 EXECUTABLE_STATES = ("AUTO_APPROVED", "APPROVED")
 _MONEY_TICKET_CAP = (Action.REFUND, Action.COUPON)
@@ -69,12 +72,19 @@ class ExecutionResult:
 
 
 class Executor:
-    def __init__(self, conn: sqlite3.Connection, clock: Clock, sop: SopConfig) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        clock: Clock,
+        sop: SopConfig,
+        faults: FaultInjector = NO_FAULTS,
+    ) -> None:
         if conn.isolation_level is not None:
             raise ValueError("executor requires an autocommit connection (isolation_level=None)")
         self._conn = conn
         self._clock = clock
         self._sop = sop
+        self._faults = faults
 
     # ------------------------------------------------------------------ public
     def execute(self, grant_id: str) -> ExecutionResult:
@@ -88,6 +98,9 @@ class Executor:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+        if result.outcome is Outcome.EXECUTED:
+            # SPEC §7.5: crash right after the money transaction committed.
+            self._faults.hit(FaultPoint.AFTER_LEDGER_COMMIT)
         return result
 
     # ------------------------------------------------------------------ transaction body
@@ -321,26 +334,19 @@ class Executor:
         extra_sql: str = "",
         extra_args: tuple[object, ...] = (),
     ) -> None:
-        """CAS on (state, version); writes the audit event in the same transaction."""
-        now = to_iso(self._clock.now())
-        cur = self._conn.execute(
-            f"UPDATE action_items SET state = ?, version = version + 1, updated_at = ?{extra_sql}"  # noqa: S608
-            " WHERE id = ? AND state = ? AND version = ?",
-            (to_state, now, *extra_args, item["id"], item["state"], item["version"]),
-        )
-        if cur.rowcount != 1:  # pragma: no cover - the write lock serializes all executors
-            raise InvalidItemStateError(f"concurrent modification of item {item['id']}")
-        self._conn.execute(
-            "INSERT INTO ticket_events (ticket_id, action_item_id, from_state, to_state, event,"
-            " actor, payload_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
-            (
-                item["ticket_id"],
-                item["id"],
-                item["state"],
-                to_state,
-                event,
-                "executor",
-                json.dumps(payload, sort_keys=True, ensure_ascii=False),
-                now,
-            ),
-        )
+        """Validated via the state-machine table; CAS + audit event + ticket aggregate."""
+        try:
+            got = transition_item(
+                self._conn,
+                item,
+                ItemEvent(event),
+                actor="executor",
+                now=self._clock.now(),
+                payload=payload,
+                extra_sql=extra_sql,
+                extra_args=extra_args,
+            )
+        except ConcurrentModificationError as exc:  # pragma: no cover - write lock serializes
+            raise InvalidItemStateError(str(exc)) from exc
+        if got != to_state:  # pragma: no cover - table and executor disagree
+            raise InvalidItemStateError(f"expected {to_state}, state machine gave {got}")

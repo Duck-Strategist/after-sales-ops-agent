@@ -30,7 +30,7 @@
 
 ## 三、测试纪律（强制）
 
-- 单元测试和集成测试**全程 Mock LLM、零网络请求**：`pytest-socket` 全局 `--disable-socket`，不允许绕过。
+- 单元测试和集成测试**全程 Mock LLM、零网络请求**：`pytest-socket` 全局 `--disable-socket --allow-hosts=127.0.0.1,::1`，不允许绕过。唯一例外是本机回环地址（2026-11-30 用户批准）：Windows 上 asyncio 事件循环和 FastAPI TestClient 需要回环 socket 对；连接任何外部主机仍会被拦截。不得再放宽，也不得用 `enable_socket` 标记绕过。
 - 真实 `deepseek-flash` 只用于：`tests/smoke/`（`@pytest.mark.smoke`，需要 `RUN_SMOKE=1` 才运行）和 Promptfoo 评测（M8）。调用真实 API 会产生费用，运行前先告知用户。
 - 并发、崩溃恢复、故障注入类测试必须真实执行（多线程、子进程 kill），不能用 Mock 冒充。
 - 测试时间统一通过注入的 `Clock` 控制，默认锚点 `2026-10-31T23:59:59Z`；禁止在业务代码中直接调用 `datetime.now()`。
