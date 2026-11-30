@@ -211,7 +211,7 @@ def test_coupon_modification_bounded_by_order_paid(env: Env, generated: Generati
     env.svc.proposer = StubProposer(lambda ctx: proposal)
     env.run("S04")
     assert env.awaiting("S04")["gate_reasons"] == '["L1-COUPON"]'
-    with pytest.raises(L2ViolationError, match="COUPON_EXCEEDS_ORDER_PAID"):
+    with pytest.raises(L2ViolationError, match="exceeds the order paid total"):
         _approve(env, "S04", decision="APPROVE_MODIFIED", amount_cny_cents=17876)
     assert _approve(env, "S04", decision="APPROVE_MODIFIED", amount_cny_cents=3000) == "DONE"
 
@@ -617,3 +617,130 @@ def test_reviewer_limits_come_from_sop() -> None:
     assert isinstance(SOP, SopConfig)
     assert SOP.reviewer_limits_cents.reviewer == 50000
     assert connect is not None
+
+
+# ------------------------------------------------------------------ M4 /code-review regressions
+def _s14_ticket(env: Env, tid: str, lines: dict[str, int]) -> None:
+    """A fresh ticket on order O-S14 with a stub proposal refunding the given lines."""
+    base = env.labels["S14"].ticket
+    intake = base.model_copy(
+        update={
+            "ticket_id": tid,
+            "requested_amount_cny_cents": None,
+            "lines": [
+                base.lines[0].model_copy(
+                    update={"order_line_id": lid, "requested_amount_cny_cents": None}
+                )
+                for lid in lines
+            ],
+        }
+    )
+    env.svc.proposer = StubProposer(
+        lambda ctx: ActionProposal(
+            ticket_id=tid,
+            intent="REFUND_REQUEST",
+            items=[
+                ProposalItem(
+                    order_line_id=lid,
+                    action=Action.REFUND,
+                    amount_cny_cents=amt,
+                    reason_code=ReasonCode.NO_REASON_RETURN,
+                )
+                for lid, amt in lines.items()
+            ],
+        )
+    )
+    env.svc.create_ticket(intake)
+
+
+def test_two_l0_items_execute_without_sibling_staleness(env: Env) -> None:
+    _s14_ticket(env, "T-2L0", {"O-S14-2": 5807, "O-S14-3": 3483})
+    assert env.svc.process("T-2L0") == "CLOSED"
+    assert sorted((i["item_version"], i["state"]) for i in env.items("T-2L0")) == [
+        (1, "DONE"),
+        (1, "DONE"),
+    ]
+    assert len(env.ledger("T-2L0")) == 2
+    assert (
+        env.n("SELECT COUNT(*) FROM ticket_events WHERE ticket_id='T-2L0' AND to_state='STALE'")
+        == 0
+    )
+
+
+def test_l1_sibling_of_executed_l0_approves_first_time(env: Env) -> None:
+    _s14_ticket(env, "T-MIX", {"O-S14-2": 3000, "O-S14-3": 3483})  # partial -> L1
+    assert env.svc.process("T-MIX") == "AWAITING_APPROVAL"
+    assert len(env.ledger("T-MIX")) == 1  # the L0 sibling already executed
+    item = env.awaiting("T-MIX")
+    assert item["gate_reasons"] == '["L1-PARTIAL-NO-REASON"]'
+    res = env.svc.decide(
+        item["id"],
+        decision="APPROVE",
+        reviewer_id="r1",
+        reviewer_role="reviewer",
+        expected_version=item["version"],
+    )
+    assert res.state == "DONE" and item["item_version"] == 1
+    assert env.ticket("T-MIX")["state"] == "CLOSED"
+
+
+def test_no_decisions_on_escalated_ticket(env: Env) -> None:
+    from aftersales.state.errors import TicketClosedError
+
+    env.run("S06")
+    item = env.awaiting("S06")
+    env.conn.execute("UPDATE tickets SET state = 'ESCALATED' WHERE id = 'S06'")
+    with pytest.raises(TicketClosedError) as ei:
+        env.svc.decide(
+            item["id"],
+            decision="APPROVE",
+            reviewer_id="r1",
+            reviewer_role="reviewer",
+            expected_version=item["version"],
+        )
+    assert ei.value.http_status == 409 and ei.value.code == "TICKET_CLOSED"
+    assert env.ledger("S06") == [] and env.item(item["id"])["state"] == "AWAITING_APPROVAL"
+
+
+def test_duplicate_lines_in_intake_are_rejected(env: Env) -> None:
+    from pydantic import ValidationError
+
+    base = env.labels["S02"].ticket
+    with pytest.raises(ValidationError, match="only once"):
+        type(base).model_validate({**base.model_dump(), "lines": [base.lines[0].model_dump()] * 2})
+
+
+def test_proposal_source_is_recorded(env: Env) -> None:
+    env.run("S02")
+
+    class LlmLike(StubProposer):
+        source = "llm"
+
+    proposal = ActionProposal(
+        ticket_id="S03",
+        intent="REFUND_REQUEST",
+        items=[
+            ProposalItem(
+                order_line_id="O-S03-1",
+                action=Action.REFUND,
+                amount_cny_cents=8640,
+                reason_code=ReasonCode.NO_REASON_RETURN,
+            )
+        ],
+    )
+    env.svc.proposer = LlmLike(lambda ctx: proposal)
+    env.run("S03")
+    rows = dict(env.conn.execute("SELECT ticket_id, source FROM proposals").fetchall())
+    assert rows == {"S02": "stub", "S03": "llm"}
+
+
+def test_cli_approve_without_awaiting_item(
+    db: Path, generated: GenerationResult, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from aftersales import cli
+
+    args = ["--db", str(db), "--labels", str(generated.seed_jsonl)]
+    assert cli.main(["run", *args, "--ticket", "S02"]) == 0
+    assert cli.main(["approve", *args, "--ticket", "S02"]) == 2
+    last = capsys.readouterr().out.strip().splitlines()[-1]
+    assert '"error": "NO_ITEM_AWAITING_APPROVAL"' in last

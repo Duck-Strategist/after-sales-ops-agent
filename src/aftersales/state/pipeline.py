@@ -24,7 +24,7 @@ from aftersales.execution.errors import ExecutionError, GrantExpiredError
 from aftersales.execution.executor import ExecutionResult, Executor, Outcome
 from aftersales.execution.faults import NO_FAULTS, FaultInjector
 from aftersales.facts.collector import FactsCollector, FactsError, load_ticket_intake
-from aftersales.facts.models import TicketContext
+from aftersales.facts.models import TicketContext, TrustedFacts
 from aftersales.policy.engine import (
     GateDecision,
     ProposalValidationError,
@@ -43,9 +43,10 @@ from aftersales.state.errors import (
     ModeNotSupportedError,
     NotFoundError,
     ReviewerLimitExceededError,
+    TicketClosedError,
     VersionConflictError,
 )
-from aftersales.state.machine import ItemEvent, ItemState, TicketState
+from aftersales.state.machine import TICKET_TERMINAL, ItemEvent, ItemState, TicketState
 from aftersales.state.outbox import DispatchReport, OutboxDispatcher
 from aftersales.state.proposer import Proposer, ProposerError
 from aftersales.state.repo import (
@@ -199,7 +200,7 @@ class TicketService:
                     to_state=TicketState.RECEIVED.value,
                 )
         except sqlite3.IntegrityError as exc:
-            if "ticket_lines" not in str(exc):
+            if "ticket_lines.reason_code" not in str(exc):
                 raise
             dup = self._open_duplicate(intake)
             if dup is None:  # pragma: no cover - the index only fires for an open duplicate
@@ -297,7 +298,14 @@ class TicketService:
             conn.execute(
                 "INSERT INTO proposals (id, ticket_id, source, raw_json, proposal_hash,"
                 " created_at) VALUES (?,?,?,?,?,?)",
-                (f"P-{ticket_id}", ticket_id, "stub", raw, _sha(raw), to_iso(self.clock.now())),
+                (
+                    f"P-{ticket_id}",
+                    ticket_id,
+                    self.proposer.source,
+                    raw,
+                    _sha(raw),
+                    to_iso(self.clock.now()),
+                ),
             )
             set_ticket_state(
                 conn, ticket, TicketState.PROPOSED, actor="proposer", now=self.clock.now()
@@ -346,7 +354,7 @@ class TicketService:
             )
             proposal_id = f"P-{ticket_id}"
             for d in result.items:
-                self._create_gated_item(ticket_id, proposal_id, d, fh, version=1)
+                self._create_gated_item(ticket_id, proposal_id, d, ctx.facts, version=1)
             recompute_ticket(conn, ticket_id, now)
 
     def _audit_security(
@@ -368,7 +376,12 @@ class TicketService:
             )
 
     def _create_gated_item(
-        self, ticket_id: str, proposal_id: str, d: GateDecision, facts_hash: str, version: int
+        self,
+        ticket_id: str,
+        proposal_id: str,
+        d: GateDecision,
+        facts: TrustedFacts,
+        version: int,
     ) -> str:
         now = self.clock.now()
         iid = item_id_for(ticket_id, d.order_line_id, d.action, version)
@@ -388,7 +401,7 @@ class TicketService:
                 d.level.value,
                 json.dumps([r.value for r in d.rules]),
                 ItemState.PROPOSED.value,
-                facts_hash,
+                facts.item_hash(d.order_line_id, coupon=d.action is Action.COUPON),
                 to_iso(now),
                 to_iso(now),
             ),
@@ -503,7 +516,7 @@ class TicketService:
                 item["ticket_id"],
                 item["proposal_id"],
                 result.items[0],
-                ctx.facts.facts_hash(),
+                ctx.facts,
                 version=version + 1,
             )
             recompute_ticket(conn, item["ticket_id"], now)
@@ -567,6 +580,11 @@ class TicketService:
             item = self._item(item_id)
             if item["state"] != ItemState.AWAITING_APPROVAL:
                 raise AlreadyDecidedError(f"item is {item['state']}")
+            ticket = self._ticket(item["ticket_id"])
+            if TicketState(ticket["state"]) in TICKET_TERMINAL:
+                # ESCALATED / BLOCKED / CLOSED: automation is over for this ticket; no
+                # remaining item may move money (manual handling happens off-system).
+                raise TicketClosedError(f"ticket is {ticket['state']}")
             if int(item["version"]) != expected_version:
                 raise VersionConflictError(
                     f"expected version {expected_version}, current {item['version']}"
@@ -575,7 +593,10 @@ class TicketService:
                 transition_item(conn, item, ItemEvent.EXPIRE, actor=f"human:{reviewer_id}", now=now)
                 return ItemExpiredError("approval window (72h) has passed")
             ctx = self._collect(item["ticket_id"])
-            if ctx.facts.facts_hash() != item["facts_hash"]:
+            fresh = ctx.facts.item_hash(
+                item["order_line_id"], coupon=item["action"] == Action.COUPON.value
+            )
+            if fresh != item["facts_hash"]:
                 transition_item(
                     conn,
                     item,
@@ -656,7 +677,7 @@ class TicketService:
             and approved is not None
             and approved > ctx.facts.order.paid_total_cny_cents
         ):
-            l2.append("COUPON_EXCEEDS_ORDER_PAID")
+            l2.append("coupon amount exceeds the order paid total")
         if l2:
             raise L2ViolationError(", ".join(l2))
         limit = getattr(self.sop.reviewer_limits_cents, role)

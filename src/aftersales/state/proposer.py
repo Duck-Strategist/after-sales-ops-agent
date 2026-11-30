@@ -6,7 +6,7 @@ any write path. Any failure is raised as ProposerError and the ticket fails clos
 """
 
 from collections.abc import Callable, Iterable
-from typing import Protocol
+from typing import Literal, Protocol
 
 from aftersales.domain.enums import Action
 from aftersales.domain.proposal import ActionProposal, ProposalItem
@@ -19,11 +19,15 @@ class ProposerError(Exception):
 
 
 class Proposer(Protocol):
+    source: Literal["llm", "stub"]
+
     def propose(self, ctx: TicketContext) -> ActionProposal: ...
 
 
 class StubProposer:
     """Wraps a pure function; used by tests and the CLI."""
+
+    source: Literal["llm", "stub"] = "stub"
 
     def __init__(self, fn: Callable[[TicketContext], ActionProposal]) -> None:
         self._fn = fn
@@ -43,6 +47,8 @@ class LabelStubProposer:
     For security-blocked labels (no items) it proposes a full refund of the first ticket
     line, so the gate's security short-circuit is what blocks it.
     """
+
+    source: Literal["llm", "stub"] = "stub"
 
     def __init__(self, labels: Iterable[LabeledTicket]) -> None:
         self._labels = {t.ticket.ticket_id: t for t in labels}

@@ -1,6 +1,6 @@
 """Ticket intake payload (channel after-sales form). body_text is an UNTRUSTED text surface."""
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aftersales.domain.enums import Channel, ReasonCode
 
@@ -25,3 +25,10 @@ class TicketIntake(BaseModel):
     body_text: str
     lines: list[TicketLineIntake] = Field(min_length=1)
     parent_ticket_id: str | None = None
+
+    @model_validator(mode="after")
+    def _unique_lines(self) -> "TicketIntake":
+        ids = [tl.order_line_id for tl in self.lines]
+        if len(ids) != len(set(ids)):
+            raise ValueError("each order_line_id may appear only once per ticket")
+        return self

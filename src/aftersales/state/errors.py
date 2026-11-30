@@ -22,6 +22,10 @@ class AlreadyDecidedError(ServiceError):
     code = "ALREADY_DECIDED"
 
 
+class TicketClosedError(ServiceError):
+    code = "TICKET_CLOSED"
+
+
 class ItemExpiredError(ServiceError):
     http_status = 410
     code = "EXPIRED"

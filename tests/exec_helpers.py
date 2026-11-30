@@ -78,6 +78,17 @@ def facts_hash(conn: sqlite3.Connection, t: LabeledTicket, now: datetime = ANCHO
     return FactsCollector(conn, FixedClock(now), SOP).collect(t.ticket).facts.facts_hash()
 
 
+def item_hash(
+    conn: sqlite3.Connection,
+    t: LabeledTicket,
+    line: str | None,
+    action: Action,
+    now: datetime = ANCHOR_NOW,
+) -> str:
+    facts = FactsCollector(conn, FixedClock(now), SOP).collect(t.ticket).facts
+    return facts.item_hash(line, coupon=action is Action.COUPON)
+
+
 def insert_item(
     conn: sqlite3.Connection,
     t: LabeledTicket,
@@ -91,7 +102,7 @@ def insert_item(
     now: datetime = ANCHOR_NOW,
 ) -> str:
     iid = item_id or f"AI-{t.ticket.ticket_id}-{action.value}-{line or 'none'}"
-    fh = facts_hash(conn, t, now)
+    fh = item_hash(conn, t, line, action, now)
     with immediate_tx(conn):
         conn.execute(
             "INSERT INTO action_items (id, ticket_id, proposal_id, order_line_id, action,"

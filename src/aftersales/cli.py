@@ -72,6 +72,11 @@ def main(argv: list[str] | None = None) -> int:
             " AND state = 'AWAITING_APPROVAL'",
             (args.ticket,),
         ).fetchone()
+        if item is None:
+            out["error"] = "NO_ITEM_AWAITING_APPROVAL"
+            print(json.dumps(out, ensure_ascii=False), flush=True)
+            svc.conn.close()
+            return 2
         res = svc.decide(
             item["id"],
             decision="APPROVE",

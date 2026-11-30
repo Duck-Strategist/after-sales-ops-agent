@@ -83,8 +83,7 @@ class TrustedFacts(_Frozen):
 
     # Pure functions of the clock: excluded from facts_hash so that the TOCTOU check at
     # execution time (SPEC §7.3) only trips on real state changes, not on time passing.
-    # The after-sales window is re-evaluated at execution instead. Cap sums stay in the
-    # hash on purpose: a new L0 booking elsewhere must invalidate a pending grant.
+    # The after-sales window is re-evaluated at execution instead.
     TIME_DERIVED_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {"as_of", "elapsed_seconds_since_delivery"}
     )
@@ -99,8 +98,28 @@ class TrustedFacts(_Frozen):
         return _canonical(self.model_dump(mode="json"))
 
     def facts_hash(self) -> str:
-        """sha256 over state facts only (excludes TIME_DERIVED_FIELDS)."""
+        """Ticket-level snapshot hash over state facts (excludes TIME_DERIVED_FIELDS)."""
         state = self.model_dump(mode="json", exclude=set(self.TIME_DERIVED_FIELDS))
+        return hashlib.sha256(_canonical(state).encode("utf-8")).hexdigest()
+
+    def item_hash(self, order_line_id: str | None, *, coupon: bool = False) -> str:
+        """Per-action-item TOCTOU hash (SPEC v0.1.7), bound into items and grants.
+
+        Covers only the facts this item depends on: the order, logistics, customer flags /
+        risk count, the item's own line (if any) and, for coupons, the order's coupon count.
+        Sibling lines and the 24h cap sums are excluded, so executing one item of a ticket
+        does not invalidate its siblings; caps are re-checked explicitly at execution for
+        L0 grants instead (SPEC §7.3).
+        """
+        line = self.line(order_line_id) if order_line_id else None
+        state: dict[str, object] = {
+            "order": self.order.model_dump(mode="json"),
+            "logistics": self.logistics.model_dump(mode="json"),
+            "customer": self.customer.model_dump(mode="json"),
+            "line": None if line is None else line.model_dump(mode="json"),
+        }
+        if coupon:
+            state["coupons_on_order"] = self.caps.coupons_on_order
         return hashlib.sha256(_canonical(state).encode("utf-8")).hexdigest()
 
 

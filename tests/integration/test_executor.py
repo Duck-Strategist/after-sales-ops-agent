@@ -654,7 +654,8 @@ def test_24h_cap_exceeded_requeues_then_human_grant_executes(
         "L1",
         '["L1-24H-CAP"]',
     )
-    assert row["facts_hash"] != old_hash
+    # Per-item hash (v0.1.7): the item's own facts did not change, only the caps did.
+    assert row["facts_hash"] == old_hash
     assert row["expires_at"] == "2026-11-03T23:59:59Z"  # +72h
     assert _ledger_rows(conn, iid) == []
     g = grants.load_grant(conn, gid)

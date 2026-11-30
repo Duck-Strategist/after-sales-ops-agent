@@ -125,7 +125,7 @@ class Executor:
             raise InvalidItemStateError(f"item {grant.action_item_id} state={state}")
 
         ctx = self._collect(grant)
-        fresh_hash = ctx.facts.facts_hash()
+        fresh_hash = ctx.facts.item_hash(grant.order_line_id, coupon=grant.action is Action.COUPON)
 
         line = ctx.facts.line(grant.order_line_id) if grant.order_line_id else None
         l2 = business_l2(ctx, grant.action, line, grant.amount_cny_cents, None)
@@ -262,8 +262,8 @@ class Executor:
         )
         try:
             res = evaluate_ticket(ctx, [proposal], SecurityVerdict(), self._sop)
-        except ProposalValidationError:  # pragma: no cover - grant mirrors a validated item
-            return GateLevel.L2, ["REGATE_INVALID"]
+        except ProposalValidationError as exc:  # pragma: no cover - grant mirrors an item
+            raise InvalidItemStateError(f"cannot re-gate item {grant.action_item_id}") from exc
         (decision,) = res.items
         return decision.level, [r.value for r in decision.rules]
 

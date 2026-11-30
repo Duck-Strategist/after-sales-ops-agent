@@ -269,3 +269,9 @@ def test_no_response_ever_contains_a_grant_id(api: Api) -> None:
     blob = "\n".join(api.bodies)
     assert not [g for g in grant_ids if g in blob]
     assert "grant" not in blob.lower()
+
+
+def test_duplicate_intake_lines_are_422(api: Api) -> None:
+    t = json.loads(api.labels["S02"].ticket.model_dump_json())
+    t["lines"] = t["lines"] * 2
+    assert api.post("/v1/tickets", {"ticket": t}).status_code == 422
