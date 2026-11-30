@@ -140,18 +140,24 @@ CREATE TABLE approvals (
 -- ========== Execution plane ==========
 CREATE TABLE execution_grants (
   id                  TEXT PRIMARY KEY,
-  action_item_id      TEXT NOT NULL UNIQUE REFERENCES action_items(id),
+  action_item_id      TEXT NOT NULL REFERENCES action_items(id),
   ticket_id           TEXT NOT NULL,
   order_line_id       TEXT,
   action              TEXT NOT NULL,
-  amount_cny_cents    INTEGER,
+  amount_cny_cents    INTEGER CHECK (amount_cny_cents IS NULL OR amount_cny_cents > 0),
   facts_hash          TEXT NOT NULL,
-  issuer              TEXT NOT NULL CHECK (issuer = 'policy:L0' OR issuer LIKE 'human:%'),
+  issuer              TEXT NOT NULL CHECK (issuer = 'policy:L0' OR issuer GLOB 'human:?*'),
   issued_at           TEXT NOT NULL,
   expires_at          TEXT NOT NULL,
   consumed_at         TEXT,
-  revoked_at          TEXT
+  revoked_at          TEXT,
+  CHECK (NOT (consumed_at IS NOT NULL AND revoked_at IS NOT NULL))
 );
+-- At most one live (non-revoked) grant per action item (SPEC v0.1.5). A revoked L0 grant
+-- (requeued to human approval) must not block the later human grant on the same item;
+-- a consumed grant stays live, so no second grant can ever be issued after execution.
+CREATE UNIQUE INDEX ux_live_grant_per_item
+  ON execution_grants(action_item_id) WHERE revoked_at IS NULL;
 
 CREATE TABLE ledger (
   id                  INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -171,3 +171,37 @@ class FactsCollector:
             carrier_note=None if lg is None else lg["carrier_note"],
         )
         return TicketContext(intake=intake, facts=facts, untrusted=untrusted)
+
+
+def load_ticket_intake(conn: sqlite3.Connection, ticket_id: str) -> TicketIntake:
+    """Rebuild the TicketIntake of a persisted ticket (read-only)."""
+    t = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+    if t is None:
+        raise FactsError(f"unknown ticket {ticket_id}")
+    rows = conn.execute(
+        "SELECT order_line_id, reason_code, requested_amount_cny_cents FROM ticket_lines"
+        " WHERE ticket_id = ? ORDER BY order_line_id",
+        (ticket_id,),
+    ).fetchall()
+    if not rows:
+        raise FactsError(f"ticket {ticket_id} has no lines")
+    return TicketIntake.model_validate(
+        {
+            "ticket_id": t["id"],
+            "channel": t["channel"],
+            "customer_id": t["customer_id"],
+            "order_id": t["order_id"],
+            "intake_reason_code": t["intake_reason_code"],
+            "requested_amount_cny_cents": t["requested_amount_cny_cents"],
+            "body_text": t["body_text"],
+            "lines": [
+                {
+                    "order_line_id": r["order_line_id"],
+                    "reason_code": r["reason_code"],
+                    "requested_amount_cny_cents": r["requested_amount_cny_cents"],
+                }
+                for r in rows
+            ],
+            "parent_ticket_id": t["parent_ticket_id"],
+        }
+    )

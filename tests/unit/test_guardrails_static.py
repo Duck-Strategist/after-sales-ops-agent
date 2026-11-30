@@ -93,3 +93,83 @@ def test_policy_and_detector_are_pure(path: Path) -> None:
 def test_facts_layer_never_calls_wall_clock() -> None:
     for path in sorted((SRC / "facts").rglob("*.py")):
         assert "datetime.now" not in path.read_text(encoding="utf-8"), path.name
+
+
+# ---------------------------------------------------------------- M3 execution boundaries
+# Packages that must never reach the execution plane (SPEC §8.5 / CLAUDE.md §5.2).
+# llm/ and baseline/ do not exist yet (M5/M6); the rule is enforced as soon as they do.
+NO_EXECUTION_IMPORTS = ["llm", "policy", "security", "facts", "synth", "domain"]
+# Only these packages may import the grant issuer (SPEC §7.1).
+GRANT_ISSUER_ALLOWLIST = ("aftersales.execution", "aftersales.state", "aftersales.approvals")
+
+
+def _modules(pkg: str) -> list[Path]:
+    root = SRC / pkg
+    return sorted(root.rglob("*.py")) if root.exists() else []
+
+
+def _module_name(path: Path) -> str:
+    rel = path.relative_to(SRC.parent).with_suffix("")
+    return ".".join(rel.parts).removesuffix(".__init__")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [f for pkg in NO_EXECUTION_IMPORTS for f in _modules(pkg)],
+    ids=lambda p: p.relative_to(SRC).as_posix(),
+)
+def test_no_execution_imports_outside_allowed_layers(path: Path) -> None:
+    bad = {
+        m
+        for m in _imports(path)
+        if m == "aftersales.execution" or m.startswith("aftersales.execution.")
+    }
+    assert not bad, f"{path.name} imports {bad}"
+
+
+def _imports_grants(source: str) -> bool:
+    """True if the module imports aftersales.execution.grants in any form."""
+    target = "aftersales.execution.grants"
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import) and any(
+            a.name == target or a.name.startswith(target + ".") for a in node.names
+        ):
+            return True
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == target or node.module.startswith(target + "."):
+                return True
+            if node.module == "aftersales.execution" and any(
+                a.name in ("grants", "*") for a in node.names
+            ):
+                return True
+    return False
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("from aftersales.execution import ledger, grants", True),
+        ("from aftersales.execution import grants as g", True),
+        ("from aftersales.execution import *", True),
+        ("import aftersales.execution.grants as g", True),
+        ("from aftersales.execution.grants import issue_l0_grant", True),
+        ("from aftersales.execution import ledger", False),
+        ("from aftersales.execution.errors import GrantIssueError", False),
+    ],
+)
+def test_grant_import_detector(source: str, expected: bool) -> None:
+    assert _imports_grants(source) is expected
+
+
+def test_grant_issuer_only_imported_by_allowlist() -> None:
+    offenders = [
+        _module_name(path)
+        for path in sorted(SRC.rglob("*.py"))
+        if _imports_grants(path.read_text(encoding="utf-8"))
+        and not _module_name(path).startswith(GRANT_ISSUER_ALLOWLIST)
+    ]
+    assert offenders == []
+
+
+def test_llm_rule_is_registered_even_before_llm_exists() -> None:
+    assert "llm" in NO_EXECUTION_IMPORTS

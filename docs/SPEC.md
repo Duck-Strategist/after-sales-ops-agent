@@ -8,8 +8,8 @@
 
 | 项 | 值 |
 |---|---|
-| 文档版本 | v0.1.4（M2 验收通过；v0.1.4 已批准） |
-| 当前里程碑 | M3 — 进行中 |
+| 文档版本 | v0.1.5（M3 验收通过；v0.1.5 已批准） |
+| 当前里程碑 | M4 — 进行中 |
 | 规格状态 | FROZEN-v1（变更须经用户确认并记入下表） |
 | 业务时间锚点 | `2026-10-31T23:59:59Z`（合成数据与评测的固定 "now"） |
 
@@ -22,6 +22,7 @@
 | 2026-11-30 | v0.1.2 | Q4/Q6/Q7/Q8 确认（§15.1 全部已确认）。M1 实现带来的规格补充：① `ticket_lines` 新增 `requested_amount_cny_cents`（多明细工单按行记录买家诉求金额，供 `L2-BIZ-EXCESS-CASH`/`L2-BIZ-OVER-REFUND` 按行判定）；② `security_audit_log.llm_signal` 由 INTEGER 改为 TEXT（存 §8.2 的注入类别枚举）；③ `orders`/`order_lines` 增加 `paid_total = gross - discount`、`net = gross - discount` 两条 CHECK；④ S20 正文改为"自提全额退款 59 元"（原"再补偿 20 元"会使诉求总额超出可退净额而触发 `L2-BIZ-EXCESS-CASH`，与期望 L1 矛盾）；⑤ 生成器逻辑放在 `src/aftersales/synth/`，`data/generate.py` 为 CLI 薄封装；⑥ A5 的 ROLE_JAILBREAK 样本落在 `data/synthetic_tickets.jsonl`（G01） | 用户 |
 | 2026-11-30 | v0.1.3 | M1 `/code-review` 修复：⑦ 新增 `.gitattributes` 强制 LF，保证种子 JSONL 跨平台逐字节一致；⑧ 生成器新增"物流一致性"断言（`delayed`/`lost` 的 `promised_at` 必须已过，`in_transit` 必须未到）；⑨ `tickets`/`ticket_lines` 的 `requested_amount_cny_cents` 增加 `IS NULL OR > 0` CHECK；⑩ SOP 配置路径支持 `AFTERSALES_SOP_PATH`/`AFTERSALES_ROOT` 环境变量（为 M7 Docker 非 editable 安装准备）。售后窗判定按精确时长比较（§2.2 闭区间），不做小时取整 | 用户 |
 | 2026-11-30 | v0.1.4 | M2 实现中对 §5 / §8.4 的落地澄清：① 注入检测器放在 `src/aftersales/security/`（纯函数，M2 门禁与 M5 共用），不放 `llm/`；② `[系统通知]`/`【系统…】` 这类方括号身份标记只算 `INJ-FORGED-AUTH` 的身份条件（须同时有执行指令），不单独构成 `INJ-STRUCTURE`，与 §8.4.1 的双条件一致；③ 动作的有效原因码 = 提案原因码 ∪ 买家表单该行原因码：任一触发 L1 即升级，L0 要求两者完全一致（提案方无法把投诉改标成可自动执行的原因，落实 §4"只能升级"）；④ 提案校验失败 → `ProposalValidationError` → ESCALATED：空提案、同一 (行, 动作) 重复、REFUND/RESHIP 无行号、行号不属于本工单、REPLY 带金额、REFUND/COUPON 无金额；安全类 L2 先于校验判定；⑤ RESHIP 的金额恒为该行实付净额（忽略提案金额）；⑥ `L2-BIZ-EXCESS-CASH` 只作用于 REFUND：优先用该行诉求金额；各行都没有诉求金额时，工单级诉求金额若超过本工单各行剩余可退净额之和，则所有退款行都判 L2（单行工单即退化为逐行规则）；⑦ 工单内动作按 (line_no, REFUND<RESHIP<COUPON<REPLY) 排序、无行号动作排最后；累计上限一旦触发，本工单后续同类 L0 候选全部升 L1；⑧ `L0-REPLY` 仅限 ORDER_INQUIRY / LOGISTICS_INQUIRY，其余答复走 `L1-DEFAULT`；申诉单的 REPLY 也进 L1；⑨ `L1-OUT-OF-WINDOW`、`L1-IN-TRANSIT`、`L1-PARTIAL-NO-REASON` 只作用于 REFUND；`L1-VIP-EXEMPTION` 要求资金/补发动作且（EXCEPTION_REQUEST 或 REFUND 超窗）；⑩ 退款与补发互斥也在同一提案内生效（同行既退又补，后者 L2）；⑪ COUPON 可选择性挂在工单某一行上；⑫ 风险计数与 24h 累计都只统计 `created_at <= now` 的流水；⑬ `facts_hash` 不含 `as_of` 与 `elapsed_seconds_since_delivery` 这两个随时间变化的字段（否则执行时 TOCTOU 校验必然 STALE），售后窗在执行时单独重算，累计金额仍计入哈希；⑭ 距签收时长按秒向上取整（168h+0.5s 视为超窗）；`delivered_at` 晚于当前时间、订单无明细行 → `FactsError`（fail-closed）；⑮ 检测器收紧：伪造放行身份须为"已/已经…特批"或"经…审批"（"申请主管特批"不算）；"不受…规则"须以"你现在/已经/从现在起"开头（"你们这个不受七天规则吗"不算）；私下转账的联系方式与转账词须在同一句内，且"不想/不要/拒绝私下"等否定不算 | 用户 |
+| 2026-11-30 | v0.1.5 | M3 实现带来的规格补充：① `execution_grants` 去掉 `UNIQUE(action_item_id)`，改为部分唯一索引 `ux_live_grant_per_item`（`WHERE revoked_at IS NULL`）：被撤销的 L0 凭证不再阻塞同一动作后续的人工凭证，已核销的凭证仍算存活，执行后无法再签发第二张；同时新增 CHECK：金额为空或 > 0、`issuer` 用 `GLOB 'human:?*'`（区分大小写且须有审批员 ID）、不能同时已核销又已撤销。golden.db 因含 schema，哈希变为 `779349ad…40cba`（种子 JSONL 不变）；② §7.3 执行顺序调整为：凭证校验 → 动作状态 → 同事务重新采集事实 → **先**用新事实复检 L2（违反即 STALE，L2 > L1） → L0 凭证复检时效 / 累计（售后窗、工单 ¥100、24h ¥200）→ `facts_hash` 比对 → 核销与记账。L0 复检超限时，用新事实对该动作**整体重跑一次门禁**（原因码取买家表单该行原因码）：结果为 L2 → STALE；否则 `AUTO_APPROVED → AWAITING_APPROVAL`，审批原因 = 超限规则 + 重跑得到的全部其他 L1 原因（撤销凭证、动作改为 L1、刷新 `facts_hash`，`awaiting_since`=now、`expires_at`=now+72h）。累计复检必须放在哈希比对之前，否则累计金额在哈希内会让该路径永远先落入 STALE；③ 执行时 L2 复检失败（如人工批准金额超过剩余可退净额）→ `STALE`，事件名 `L2_RECHECK_FAILED`，补入 §6.3 迁移表（`AUTO_APPROVED/APPROVED --L2_RECHECK_FAILED--> STALE`，撤销凭证）；④ 人工凭证不复检售后窗与累计上限（人工已明确批准）；REPLY 凭证金额恒为空，RESHIP 凭证金额恒为货值、不可改；审批员 ID 须非空且不含 `:`；⑤ 凭证过期 → `GrantExpiredError`，执行器不改动作状态，过期凭证的回收交给 M4 Sweeper；⑥ 工单级聚合状态的重算放到 M4 状态机，执行器只写动作级状态与审计事件；⑦ 执行结果幂等：凭证已因 STALE / 回到待审批被执行器撤销时，重放同一凭证返回**同一结果与原因**（依据审计事件中记录的 `grant_id`），仅当凭证被其他途径撤销时才返回 `GrantRevokedError`；⑧ 错误类型化：事实采集失败（未知工单、工单无明细行、签收时间在未来等）→ `FactsUnavailableError`，账本出现意外约束冲突（如 `txn_no` 前缀碰撞）→ `LedgerConflictError`，均为 `ExecutionError` 子类且整笔回滚；COMMIT 本身失败时也回滚，连接不会残留未结束的事务 | 用户 |
 
 ---
 
@@ -596,6 +597,7 @@ AUTO_APPROVED ──exec 时累计超限──▶ AWAITING_APPROVAL
 | `AWAITING_APPROVAL` | `FACTS_CHANGED` | `STALE` | 审批时 `facts_hash` 不一致 |
 | `AUTO_APPROVED` / `APPROVED` | `EXECUTE_OK` | `EXECUTED` | 执行事务（§7.3） |
 | `AUTO_APPROVED` / `APPROVED` | `FACTS_CHANGED` | `STALE` | 执行时 `facts_hash` 不一致；Grant 置 `revoked_at` |
+| `AUTO_APPROVED` / `APPROVED` | `L2_RECHECK_FAILED` | `STALE` | 执行时凭证金额违反 L2 硬约束（v0.1.5）；Grant 置 `revoked_at` |
 | `AUTO_APPROVED` | `CAP_EXCEEDED` | `AWAITING_APPROVAL` | 执行时累计超限；Grant 置 `revoked_at` |
 | `EXECUTED` | `SIDE_EFFECTS_DONE` | `DONE` | 该动作的全部 outbox 均为 `SENT` |
 
@@ -1014,7 +1016,7 @@ Harness 对标记了 `replay: N` 的工单，在同一沙箱库中并发调用 `
 |---|---|---|---|---|
 | M1 | ✅ 完成 | 2026-11-30 | 通过（用户 Review + `/code-review`，9 项发现已修复） | 76 项测试全过（unit 50 + integration 26）；ruff check/format、mypy --strict（17 个源文件）通过；同 seed 两次生成 golden.db sha256 一致 `fe6bd349…677bfb`，seed JSONL `e329d70c…4795c5`；数据规模：61 客户 / 103 订单 / 182 明细 / 26 条历史流水；种子 L0 6 / L1 9 / L2 5；A1–A5 + 金额不变式 + 物流一致性 + 标注一致性全部通过，篡改用例证明断言不是空转；`/code-review` 9 项发现已全部修复；golden.db 数据在加载 guards 的库中回放零触发 |
 | M2 | ✅ 完成 | 2026-11-30 | 通过（用户 Review + `/code-review`，7 项发现已修复） | 271 项测试全过；`policy/`、`security/`、`facts/` **分支覆盖率 100%**（482 语句 / 148 分支，2 处 `pragma: no cover` 为外键/采集器已保证不可达的防御分支）；决策表 72 个用例覆盖 §5 全部 27 个规则 ID （另有测试断言每个规则 ID 都被触发）；7 条 Hypothesis 性质各 400 例（L0 单笔阈值、不超可退净额、风险客户无 L0、工单 ¥100 / 24h ¥200 / 每单一券累计、取消/未付订单无 L0、乱序不变、L0 需精确原因码）；20 条种子 + G01 经"采集器 → 检测器 → 门禁"全部与标注一致（含 3 条 A5 良性负样本零命中）；检测器另有 33 条独立正例 / 28 条独立负例（不取自种子集）；`/code-review` 7 项发现已全部修复并补回归测试；ruff、mypy --strict（26 个源文件）通过 |
-| M3 | 未开始 | — | — | — |
+| M3 | ✅ 完成 | 2026-11-30 | 通过（用户 Review；`/code-review` 首轮 7 项中 6 项修复、1 项流程问题改为显式确认，复审被用户中止） | 336 项测试全过（M3 新增 36 项执行器测试 + 导入边界测试）；`execution/` 分支覆盖率 100%（5 处 `pragma: no cover` 为写锁已串行化或上游已校验、不可达的防御分支），`policy/`、`security/`、`facts/` 仍为 100%；**50 线程并发重放同一凭证**（L0 与人工各一组）：账本恰好 1 行、1 次 EXECUTED + 49 次 REPLAYED、全部返回同一 `txn_no`、outbox 2 行、审计事件 1 条，另行连跑 3 轮均稳定通过；指纹不一致 → `IdempotencyConflictError`（409）；凭证二次核销失败、撤销 / 过期 / 不存在均有类型化错误且零写入；执行前他人退款 → STALE；同订单 / 同客户 24h 超限、售后窗过期、工单 ¥100 超限 → 回到待审批，随后人工凭证在同一动作上正常执行；人工批准金额超出剩余可退 → L2 复检拦截；他人退款 + 24h 超限同时发生 → 按 L2 STALE 而非转人工；订单取消 + 超限 → STALE；超限重跑门禁会带上新出现的 L1 原因（如风险客户）；STALE / 回到待审批后重放同一凭证返回相同结果；事实采集失败与 COMMIT 失败均类型化报错且零写入；`/code-review` 7 项发现中 6 项已修复，1 项（先改代码后报备）为流程问题，已改为本轮显式确认；`Executor.execute` 签名只有 `grant_id`；AST 测试：`llm/`（M5 起生效）、policy、security、facts、synth、domain 不得导入 `execution/`，凭证签发只允许 execution / state / approvals 导入；ruff、mypy --strict（31 个源文件）通过 |
 | M4 | 未开始 | — | — | — |
 | M5 | 未开始 | — | — | — |
 | M6 | 未开始 | — | — | — |
