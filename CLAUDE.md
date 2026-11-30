@@ -67,7 +67,7 @@
 ```powershell
 uv sync
 uv run pytest
-uv run pytest --cov=aftersales.policy --cov-branch
+uv run pytest --cov=aftersales.policy --cov=aftersales.security --cov=aftersales.facts --cov-branch --cov-report=term-missing
 uv run ruff check . ; uv run ruff format --check .
 uv run mypy --strict src/
 uv run python data/generate.py --seed 20261031 --out data/golden.db

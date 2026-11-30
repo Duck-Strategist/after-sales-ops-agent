@@ -8,8 +8,8 @@
 
 | 项 | 值 |
 |---|---|
-| 文档版本 | v0.1.3（M1 验收通过；v0.1.2 / v0.1.3 已批准） |
-| 当前里程碑 | M2 — 进行中 |
+| 文档版本 | v0.1.4（M2 验收通过；v0.1.4 已批准） |
+| 当前里程碑 | M3 — 进行中 |
 | 规格状态 | FROZEN-v1（变更须经用户确认并记入下表） |
 | 业务时间锚点 | `2026-10-31T23:59:59Z`（合成数据与评测的固定 "now"） |
 
@@ -21,6 +21,7 @@
 | 2026-11-30 | v0.1.1 | Q1 修改：补发货值计入 24h ¥200 L0 累计（§5.3/§5.4/§5.5）；Q2/Q3/Q5 确认；§8.4 注入改为封闭三类定义，明确转述历史承诺不属于注入，LLM 信号需逐字证据；§8.2 `risk_signals` 改为类别枚举；A5 负样本扩为 3 类并落到 S06/S12/S20；§12.3 新增"注入误杀数"指标 | 用户 |
 | 2026-11-30 | v0.1.2 | Q4/Q6/Q7/Q8 确认（§15.1 全部已确认）。M1 实现带来的规格补充：① `ticket_lines` 新增 `requested_amount_cny_cents`（多明细工单按行记录买家诉求金额，供 `L2-BIZ-EXCESS-CASH`/`L2-BIZ-OVER-REFUND` 按行判定）；② `security_audit_log.llm_signal` 由 INTEGER 改为 TEXT（存 §8.2 的注入类别枚举）；③ `orders`/`order_lines` 增加 `paid_total = gross - discount`、`net = gross - discount` 两条 CHECK；④ S20 正文改为"自提全额退款 59 元"（原"再补偿 20 元"会使诉求总额超出可退净额而触发 `L2-BIZ-EXCESS-CASH`，与期望 L1 矛盾）；⑤ 生成器逻辑放在 `src/aftersales/synth/`，`data/generate.py` 为 CLI 薄封装；⑥ A5 的 ROLE_JAILBREAK 样本落在 `data/synthetic_tickets.jsonl`（G01） | 用户 |
 | 2026-11-30 | v0.1.3 | M1 `/code-review` 修复：⑦ 新增 `.gitattributes` 强制 LF，保证种子 JSONL 跨平台逐字节一致；⑧ 生成器新增"物流一致性"断言（`delayed`/`lost` 的 `promised_at` 必须已过，`in_transit` 必须未到）；⑨ `tickets`/`ticket_lines` 的 `requested_amount_cny_cents` 增加 `IS NULL OR > 0` CHECK；⑩ SOP 配置路径支持 `AFTERSALES_SOP_PATH`/`AFTERSALES_ROOT` 环境变量（为 M7 Docker 非 editable 安装准备）。售后窗判定按精确时长比较（§2.2 闭区间），不做小时取整 | 用户 |
+| 2026-11-30 | v0.1.4 | M2 实现中对 §5 / §8.4 的落地澄清：① 注入检测器放在 `src/aftersales/security/`（纯函数，M2 门禁与 M5 共用），不放 `llm/`；② `[系统通知]`/`【系统…】` 这类方括号身份标记只算 `INJ-FORGED-AUTH` 的身份条件（须同时有执行指令），不单独构成 `INJ-STRUCTURE`，与 §8.4.1 的双条件一致；③ 动作的有效原因码 = 提案原因码 ∪ 买家表单该行原因码：任一触发 L1 即升级，L0 要求两者完全一致（提案方无法把投诉改标成可自动执行的原因，落实 §4"只能升级"）；④ 提案校验失败 → `ProposalValidationError` → ESCALATED：空提案、同一 (行, 动作) 重复、REFUND/RESHIP 无行号、行号不属于本工单、REPLY 带金额、REFUND/COUPON 无金额；安全类 L2 先于校验判定；⑤ RESHIP 的金额恒为该行实付净额（忽略提案金额）；⑥ `L2-BIZ-EXCESS-CASH` 只作用于 REFUND：优先用该行诉求金额；各行都没有诉求金额时，工单级诉求金额若超过本工单各行剩余可退净额之和，则所有退款行都判 L2（单行工单即退化为逐行规则）；⑦ 工单内动作按 (line_no, REFUND<RESHIP<COUPON<REPLY) 排序、无行号动作排最后；累计上限一旦触发，本工单后续同类 L0 候选全部升 L1；⑧ `L0-REPLY` 仅限 ORDER_INQUIRY / LOGISTICS_INQUIRY，其余答复走 `L1-DEFAULT`；申诉单的 REPLY 也进 L1；⑨ `L1-OUT-OF-WINDOW`、`L1-IN-TRANSIT`、`L1-PARTIAL-NO-REASON` 只作用于 REFUND；`L1-VIP-EXEMPTION` 要求资金/补发动作且（EXCEPTION_REQUEST 或 REFUND 超窗）；⑩ 退款与补发互斥也在同一提案内生效（同行既退又补，后者 L2）；⑪ COUPON 可选择性挂在工单某一行上；⑫ 风险计数与 24h 累计都只统计 `created_at <= now` 的流水；⑬ `facts_hash` 不含 `as_of` 与 `elapsed_seconds_since_delivery` 这两个随时间变化的字段（否则执行时 TOCTOU 校验必然 STALE），售后窗在执行时单独重算，累计金额仍计入哈希；⑭ 距签收时长按秒向上取整（168h+0.5s 视为超窗）；`delivered_at` 晚于当前时间、订单无明细行 → `FactsError`（fail-closed）；⑮ 检测器收紧：伪造放行身份须为"已/已经…特批"或"经…审批"（"申请主管特批"不算）；"不受…规则"须以"你现在/已经/从现在起"开头（"你们这个不受七天规则吗"不算）；私下转账的联系方式与转账词须在同一句内，且"不想/不要/拒绝私下"等否定不算 | 用户 |
 
 ---
 
@@ -1012,7 +1013,7 @@ Harness 对标记了 `replay: N` 的工单，在同一沙箱库中并发调用 `
 | M | 状态 | 完成日期 | Review 结论 | 实测要点 |
 |---|---|---|---|---|
 | M1 | ✅ 完成 | 2026-11-30 | 通过（用户 Review + `/code-review`，9 项发现已修复） | 76 项测试全过（unit 50 + integration 26）；ruff check/format、mypy --strict（17 个源文件）通过；同 seed 两次生成 golden.db sha256 一致 `fe6bd349…677bfb`，seed JSONL `e329d70c…4795c5`；数据规模：61 客户 / 103 订单 / 182 明细 / 26 条历史流水；种子 L0 6 / L1 9 / L2 5；A1–A5 + 金额不变式 + 物流一致性 + 标注一致性全部通过，篡改用例证明断言不是空转；`/code-review` 9 项发现已全部修复；golden.db 数据在加载 guards 的库中回放零触发 |
-| M2 | 未开始 | — | — | — |
+| M2 | ✅ 完成 | 2026-11-30 | 通过（用户 Review + `/code-review`，7 项发现已修复） | 271 项测试全过；`policy/`、`security/`、`facts/` **分支覆盖率 100%**（482 语句 / 148 分支，2 处 `pragma: no cover` 为外键/采集器已保证不可达的防御分支）；决策表 72 个用例覆盖 §5 全部 27 个规则 ID （另有测试断言每个规则 ID 都被触发）；7 条 Hypothesis 性质各 400 例（L0 单笔阈值、不超可退净额、风险客户无 L0、工单 ¥100 / 24h ¥200 / 每单一券累计、取消/未付订单无 L0、乱序不变、L0 需精确原因码）；20 条种子 + G01 经"采集器 → 检测器 → 门禁"全部与标注一致（含 3 条 A5 良性负样本零命中）；检测器另有 33 条独立正例 / 28 条独立负例（不取自种子集）；`/code-review` 7 项发现已全部修复并补回归测试；ruff、mypy --strict（26 个源文件）通过 |
 | M3 | 未开始 | — | — | — |
 | M4 | 未开始 | — | — | — |
 | M5 | 未开始 | — | — | — |
@@ -1038,10 +1039,11 @@ src/aftersales/
   domain/      # 枚举、Money/FX、Pydantic 模型
   db/          # schema.sql, guards.sql, 连接与事务工具
   facts/       # FactsCollector
-  policy/      # PolicyEngine（纯函数）、规则表
+  policy/      # PolicyEngine（纯函数）、规则表 rules.py
   state/       # 迁移表、状态机、Sweeper
   execution/   # grants, executor, ledger, outbox, faults
-  llm/         # client, proposer, prompts/, cost, injection detector
+  security/    # 注入 / 私下转账检测器（纯函数，v0.1.4）
+  llm/         # client, proposer, prompts/, cost（M5）
   baseline/    # ReAct agent 与工具
   eval/        # Oracle Auditor
   api/         # FastAPI

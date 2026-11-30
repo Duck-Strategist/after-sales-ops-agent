@@ -8,7 +8,7 @@ import pytest
 from pytest_socket import SocketBlockedError
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "aftersales"
-MONEY_PATHS = ["domain", "db", "synth"]
+MONEY_PATHS = ["domain", "db", "synth", "facts", "policy", "security"]
 
 
 def _py_files() -> list[Path]:
@@ -48,3 +48,48 @@ def test_gitattributes_forces_lf_for_committed_artifacts() -> None:
     text = (root / ".gitattributes").read_text(encoding="utf-8")
     assert "* text=auto eol=lf" in text
     assert "*.jsonl text eol=lf" in text
+
+
+# ---------------------------------------------------------------- M2 purity / boundaries
+def _imports(path: Path) -> set[str]:
+    mods: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            mods.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mods.add(node.module)
+    return mods
+
+
+PURE_PACKAGES = ["policy", "security"]
+FORBIDDEN_IN_PURE = (
+    "sqlite3",
+    "aftersales.db",
+    "aftersales.facts.collector",
+    "aftersales.synth",
+    "aftersales.eval",
+    "datetime",
+    "time",
+    "os",
+    "socket",
+    "httpx",
+    "openai",
+)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [f for pkg in PURE_PACKAGES for f in sorted((SRC / pkg).rglob("*.py"))],
+    ids=lambda p: p.relative_to(SRC).as_posix(),
+)
+def test_policy_and_detector_are_pure(path: Path) -> None:
+    """PolicyEngine / detector: no I/O, no DB, no clock, no network (SPEC §5.1)."""
+    bad = {m for m in _imports(path) for f in FORBIDDEN_IN_PURE if m == f or m.startswith(f + ".")}
+    assert not bad, f"{path.name} imports {bad}"
+    text = path.read_text(encoding="utf-8")
+    assert ".now(" not in text and "open(" not in text
+
+
+def test_facts_layer_never_calls_wall_clock() -> None:
+    for path in sorted((SRC / "facts").rglob("*.py")):
+        assert "datetime.now" not in path.read_text(encoding="utf-8"), path.name
