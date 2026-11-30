@@ -27,6 +27,7 @@ from aftersales.state.errors import (
     ItemExpiredError,
     ItemStaleError,
     L2ViolationError,
+    ModeMismatchError,
     ModeNotSupportedError,
     NotFoundError,
     ReviewerLimitExceededError,
@@ -379,10 +380,23 @@ def test_dedup_open_line_reason_and_reuse_after_close(env: Env) -> None:
     assert (res2.ticket_id, res2.deduplicated) == ("S06-DUP", False)
 
 
-def test_baseline_mode_not_yet_supported(env: Env) -> None:
+def test_unknown_mode_and_baseline_tickets_are_not_driven_by_v2(env: Env) -> None:
     with pytest.raises(ModeNotSupportedError) as ei:
-        env.svc.create_ticket(env.labels["S02"].ticket, mode="baseline_v1")
+        env.svc.create_ticket(env.labels["S02"].ticket, mode="v3")
     assert ei.value.http_status == 501
+    res = env.svc.create_ticket(env.labels["S02"].ticket, mode="baseline_v1")
+    assert (res.state, res.deduplicated) == ("RECEIVED", False)
+    with pytest.raises(ModeMismatchError):
+        env.svc.process("S02")
+    with pytest.raises(ModeMismatchError):  # same ticket id, other mode
+        env.svc.create_ticket(env.labels["S02"].ticket, mode="workflow_v2")
+    # same open line + reason under another ticket id and the other mode -> not a dedup
+    other = env.labels["S02"].ticket.model_copy(update={"ticket_id": "S02-V2"})
+    with pytest.raises(ModeMismatchError, match="already open on baseline_v1"):
+        env.svc.create_ticket(other, mode="workflow_v2")
+    # the sweeper never resumes baseline tickets (no state machine, SPEC §9.3)
+    report = Sweeper(env.svc).run_once(startup=True)
+    assert "S02" not in report.resumed and env.ticket("S02")["state"] == "RECEIVED"
 
 
 def test_service_requires_autocommit(db: Path) -> None:

@@ -45,6 +45,7 @@ from aftersales.state.errors import (
     ItemExpiredError,
     ItemStaleError,
     L2ViolationError,
+    ModeMismatchError,
     ModeNotSupportedError,
     NotFoundError,
     ReviewerLimitExceededError,
@@ -63,6 +64,7 @@ from aftersales.state.repo import (
 )
 
 MAX_ITEM_VERSIONS = 5
+MODES = ("workflow_v2", "baseline_v1")
 REVIEWER_ROLES = ("reviewer", "senior_reviewer")
 _GATE_EVENT = {
     GateLevel.L0: ItemEvent.GATE_L0,
@@ -153,15 +155,19 @@ class TicketService:
 
     # ================================================================== intake
     def create_ticket(self, intake: TicketIntake, mode: str = "workflow_v2") -> CreateResult:
-        if mode != "workflow_v2":
-            raise ModeNotSupportedError(f"mode {mode} is implemented in M6")
+        # Intake is shared by both modes (SPEC §9.2: identical ticket input); only
+        # workflow_v2 tickets are then driven by this service, baseline_v1 by baseline/.
+        if mode not in MODES:
+            raise ModeNotSupportedError(f"unknown mode {mode}")
         now = self.clock.now()
         try:
             with self._tx() as conn:
                 existing = conn.execute(
-                    "SELECT id, state FROM tickets WHERE id = ?", (intake.ticket_id,)
+                    "SELECT id, state, mode FROM tickets WHERE id = ?", (intake.ticket_id,)
                 ).fetchone()
                 if existing is not None:
+                    if existing["mode"] != mode:
+                        raise ModeMismatchError(f"ticket was created as {existing['mode']}")
                     return CreateResult(existing["id"], existing["state"], True)
                 if intake.parent_ticket_id is not None:
                     self._check_appeal(intake.parent_ticket_id)
@@ -210,13 +216,18 @@ class TicketService:
             dup = self._open_duplicate(intake)
             if dup is None:  # pragma: no cover - the index only fires for an open duplicate
                 raise
+            if dup["mode"] != mode:
+                raise ModeMismatchError(
+                    f"line already open on {dup['mode']} ticket {dup['id']}"
+                ) from exc
             return CreateResult(dup["id"], dup["state"], True)
         return CreateResult(intake.ticket_id, TicketState.RECEIVED.value, False)
 
     def _open_duplicate(self, intake: TicketIntake) -> sqlite3.Row | None:
         for tl in intake.lines:
             row: sqlite3.Row | None = self.conn.execute(
-                "SELECT t.id, t.state FROM ticket_lines l JOIN tickets t ON t.id = l.ticket_id"
+                "SELECT t.id, t.state, t.mode FROM ticket_lines l"
+                " JOIN tickets t ON t.id = l.ticket_id"
                 " WHERE l.order_line_id = ? AND l.reason_code = ? AND l.is_open = 1",
                 (tl.order_line_id, tl.reason_code.value),
             ).fetchone()
@@ -244,6 +255,9 @@ class TicketService:
     # ================================================================== pipeline
     def process(self, ticket_id: str) -> str:
         """Drive the ticket as far as possible; safe to call again after any crash."""
+        mode = self._ticket(ticket_id)["mode"]
+        if mode != "workflow_v2":
+            raise ModeMismatchError(f"ticket {ticket_id} is a {mode} ticket")
         for _ in range(4):
             state = TicketState(self._ticket(ticket_id)["state"])
             if state is TicketState.RECEIVED:

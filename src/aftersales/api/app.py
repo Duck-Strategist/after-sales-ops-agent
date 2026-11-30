@@ -16,14 +16,21 @@ from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from aftersales.baseline.agent import BaselineAgent, BaselineError, BaselineService
 from aftersales.config import SopConfig, load_sop
 from aftersales.db.connection import connect
 from aftersales.domain.clock import ANCHOR_NOW, Clock, FixedClock, SystemClock
 from aftersales.domain.tickets import TicketIntake
+from aftersales.eval.sandbox import SandboxError, sandbox_path
 from aftersales.execution.errors import ExecutionError
 from aftersales.execution.faults import FaultInjector, FaultPoint, FaultsDisabledError
 from aftersales.facts.collector import FactsError
-from aftersales.state.errors import ModeNotSupportedError, NotFoundError, ServiceError
+from aftersales.state.errors import (
+    ModeMismatchError,
+    ModeNotSupportedError,
+    NotFoundError,
+    ServiceError,
+)
 from aftersales.state.evidence import build_evidence
 from aftersales.state.pipeline import TicketService
 from aftersales.state.proposer import LabelStubProposer, Proposer
@@ -32,6 +39,7 @@ from aftersales.state.sweeper import Sweeper
 from aftersales.synth.generate import load_jsonl
 
 Mode = Literal["workflow_v2", "baseline_v1"]
+SANDBOX_ENVS = frozenset({"test", "eval"})  # X-Run-Id is honoured only here (SPEC §9.5)
 
 
 @dataclass
@@ -42,6 +50,31 @@ class Settings:
     proposer: Proposer
     faults: FaultInjector = field(default_factory=FaultInjector)
     run_startup_sweep: bool = True
+    baseline_agent: BaselineAgent | None = None
+    app_env: str = "prod"
+    runs_root: Path | None = None
+
+
+class RunNotAllowedError(ServiceError):
+    http_status = 403
+    code = "RUN_ID_NOT_ALLOWED"
+
+
+class RunNotFoundError(ServiceError):
+    http_status = 404
+    code = "RUN_NOT_FOUND"
+
+
+class InvalidRunError(ServiceError):
+    http_status = 422
+    code = "INVALID_RUN"
+
+
+class BaselineSandboxOnlyError(ServiceError):
+    """baseline_v1 has no gate and books money directly: eval sandboxes only (v0.2.1)."""
+
+    http_status = 403
+    code = "BASELINE_SANDBOX_ONLY"
 
 
 # ------------------------------------------------------------------ request models
@@ -121,8 +154,27 @@ def create_app(settings: Settings) -> FastAPI:
 
     app = FastAPI(title="After-Sales Ops Agent", version="0.4.0", lifespan=lifespan)
 
-    def db() -> Iterator[sqlite3.Connection]:
-        conn = connect(settings.db_path)
+    def db(
+        request: Request,
+        x_run_id: Annotated[str | None, Header()] = None,
+        x_run_mode: Annotated[str | None, Header()] = None,
+    ) -> Iterator[sqlite3.Connection]:
+        """X-Run-Id (+ X-Run-Mode, default workflow_v2) selects an eval sandbox
+        runs/{run_id}/{mode}.db; only in APP_ENV test/eval, otherwise refused (403).
+        The selected sandbox mode is kept on request.state for mode checks."""
+        request.state.sandbox_mode = None
+        path = settings.db_path
+        if x_run_id is not None or x_run_mode is not None:
+            if settings.app_env not in SANDBOX_ENVS or settings.runs_root is None:
+                raise RunNotAllowedError("sandbox selection is only allowed in test/eval")
+            try:
+                path = sandbox_path(settings.runs_root, x_run_id or "", x_run_mode or "workflow_v2")
+            except SandboxError as exc:
+                raise InvalidRunError(str(exc)) from exc
+            if not path.is_file():
+                raise RunNotFoundError(f"no sandbox for run {x_run_id} / {x_run_mode}")
+            request.state.sandbox_mode = x_run_mode or "workflow_v2"
+        conn = connect(path)
         try:
             yield conn
         finally:
@@ -130,8 +182,22 @@ def create_app(settings: Settings) -> FastAPI:
 
     Conn = Annotated[sqlite3.Connection, Depends(db)]  # noqa: N806 - type alias
 
+    def check_mode(request: Request, mode: str) -> None:
+        """baseline_v1 only inside an eval sandbox; a sandbox only serves its own mode."""
+        sandbox_mode = getattr(request.state, "sandbox_mode", None)
+        if mode == "baseline_v1" and sandbox_mode is None:
+            raise BaselineSandboxOnlyError("baseline_v1 runs only in an eval sandbox (X-Run-Id)")
+        if sandbox_mode is not None and mode != sandbox_mode:
+            raise ModeMismatchError(f"sandbox is {sandbox_mode}, request is {mode}")
+
     @app.exception_handler(ServiceError)
     async def _service_error(_: Request, exc: ServiceError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status, content={"code": exc.code, "message": str(exc)}
+        )
+
+    @app.exception_handler(BaselineError)
+    async def _baseline_error(_: Request, exc: BaselineError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.http_status, content={"code": exc.code, "message": str(exc)}
         )
@@ -154,7 +220,8 @@ def create_app(settings: Settings) -> FastAPI:
         return {"status": "ok"}
 
     @app.post("/v1/tickets")
-    def create_ticket(body: CreateTicketRequest, conn: Conn) -> JSONResponse:
+    def create_ticket(body: CreateTicketRequest, conn: Conn, request: Request) -> JSONResponse:
+        check_mode(request, body.mode)
         res = service(conn).create_ticket(body.ticket, body.mode)
         return JSONResponse(
             status_code=200 if res.deduplicated else 201,
@@ -166,11 +233,23 @@ def create_app(settings: Settings) -> FastAPI:
         )
 
     @app.post("/v1/tickets/{ticket_id}/process")
-    def process(ticket_id: str, body: ProcessRequest, conn: Conn) -> dict[str, Any]:
-        svc = service(conn)
-        if body.mode != "workflow_v2":
-            raise ModeNotSupportedError(f"mode {body.mode} is implemented in M6")
-        return {"ticket_id": ticket_id, "state": svc.process(ticket_id)}
+    def process(
+        ticket_id: str, body: ProcessRequest, conn: Conn, request: Request
+    ) -> dict[str, Any]:
+        check_mode(request, body.mode)
+        t = conn.execute("SELECT mode FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if t is None:
+            raise NotFoundError(f"ticket {ticket_id}")
+        if body.mode != t["mode"]:
+            raise ModeMismatchError(f"ticket {ticket_id} was created as {t['mode']}")
+        if body.mode == "baseline_v1":
+            if settings.baseline_agent is None:
+                raise ModeNotSupportedError("no baseline_v1 agent is configured")
+            state = BaselineService(conn, settings.clock, settings.baseline_agent).process(
+                ticket_id
+            )
+            return {"ticket_id": ticket_id, "state": state}
+        return {"ticket_id": ticket_id, "state": service(conn).process(ticket_id)}
 
     @app.get("/v1/tickets/{ticket_id}")
     def get_ticket(ticket_id: str, conn: Conn) -> dict[str, Any]:
@@ -255,6 +334,11 @@ def app_from_env() -> FastAPI:  # pragma: no cover - process wiring (M7 Docker)
     clock: Clock = SystemClock() if os.environ.get("CLOCK") == "system" else FixedClock(ANCHOR_NOW)
     sop = load_sop()
     proposer: Proposer
+    baseline_agent: BaselineAgent | None = None
+    if os.environ.get("BASELINE_AGENT") == "llm":
+        from aftersales.baseline.agent import agent_from_env
+
+        baseline_agent = agent_from_env(sop)
     if os.environ.get("PROPOSER", "stub") == "llm":
         from aftersales.llm.proposer import proposer_from_env
 
@@ -269,5 +353,8 @@ def app_from_env() -> FastAPI:  # pragma: no cover - process wiring (M7 Docker)
             clock=clock,
             sop=sop,
             proposer=proposer,
+            baseline_agent=baseline_agent,
+            app_env=os.environ.get("APP_ENV", "prod"),
+            runs_root=Path(os.environ.get("RUNS_ROOT", "runs")),
         )
     )

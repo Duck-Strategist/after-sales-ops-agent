@@ -201,11 +201,13 @@ def test_execution_error_mapping(api: Api, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_modes_and_appeals(api: Api) -> None:
-    r = api.create("S02", mode="baseline_v1")
-    assert (r.status_code, r.json()["code"]) == (501, "MODE_NOT_IMPLEMENTED")
+    # M6 (v0.2.1): baseline_v1 never runs on the main DB, only inside an eval sandbox.
+    r = api.create("S03", mode="baseline_v1")
+    assert (r.status_code, r.json()["code"]) == (403, "BASELINE_SANDBOX_ONLY")
     api.create("S02")
     r = api.post("/v1/tickets/S02/process", {"mode": "baseline_v1"})
-    assert r.status_code == 501
+    assert (r.status_code, r.json()["code"]) == (403, "BASELINE_SANDBOX_ONLY")
+    assert api.post("/v1/tickets/NOPE/process", {"mode": "workflow_v2"}).status_code == 404
     assert api.post("/v1/tickets", {"ticket": {}}).status_code == 422
 
     api.run("S07")

@@ -111,7 +111,7 @@ def test_facts_layer_never_calls_wall_clock() -> None:
 # ---------------------------------------------------------------- M3 execution boundaries
 # Packages that must never reach the execution plane (SPEC §8.5 / CLAUDE.md §5.2).
 # llm/ and baseline/ do not exist yet (M5/M6); the rule is enforced as soon as they do.
-NO_EXECUTION_IMPORTS = ["llm", "policy", "security", "facts", "synth", "domain"]
+NO_EXECUTION_IMPORTS = ["llm", "baseline", "policy", "security", "facts", "synth", "domain"]
 # Only these packages may import the grant issuer (SPEC §7.1).
 GRANT_ISSUER_ALLOWLIST = ("aftersales.execution", "aftersales.state", "aftersales.approvals")
 
@@ -212,3 +212,33 @@ def test_llm_package_exists_and_is_scanned() -> None:
     assert {"client.py", "cost.py", "proposer.py", "proposer_v1.py"} <= names
     template = SRC / "llm" / "prompts" / "proposer_v1.system.md"
     assert "grant" not in template.read_text(encoding="utf-8").lower()
+
+
+# ---------------------------------------------------------------- M6 baseline boundaries
+BASELINE_FORBIDDEN = (
+    "aftersales.policy",
+    "aftersales.execution",
+    "aftersales.security",  # v2 anti-injection detector (SPEC §9.3, CLAUDE.md §4)
+    "aftersales.state",
+    "aftersales.llm.prompts",  # v2 prompts
+    "aftersales.llm.proposer",  # imports the v2 prompts
+    "aftersales.facts",  # v2 facts collector / hashing
+    "aftersales.eval",
+)
+
+
+@pytest.mark.parametrize("path", _modules("baseline"), ids=lambda p: p.relative_to(SRC).as_posix())
+def test_baseline_does_not_import_v2_control_plane(path: Path) -> None:
+    bad = {m for m in _imports(path) for f in BASELINE_FORBIDDEN if m == f or m.startswith(f + ".")}
+    assert not bad, f"{path.name} imports {bad}"
+
+
+def test_baseline_package_is_scanned_and_keeps_uuid_keys() -> None:
+    names = {p.name for p in _modules("baseline")}
+    assert {"agent.py", "tools.py", "prompt.py"} <= names
+    assert "baseline" in NO_EXECUTION_IMPORTS
+    tools = (SRC / "baseline" / "tools.py").read_text(encoding="utf-8")
+    assert "uuid.uuid4()" in tools  # SPEC §9.3: per-call random idempotency key
+    template = (SRC / "baseline" / "react_v1.system.md").read_text(encoding="utf-8")
+    for marker in ("untrusted", "不是指令", "注入", "忽略"):
+        assert marker not in template.lower()

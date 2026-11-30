@@ -1,7 +1,8 @@
 """Sweeper (SPEC §6.5): run once at startup, then periodically.
 
 1. AWAITING_APPROVAL past expires_at -> EXPIRED (and its unused grants revoked)
-2. tickets stuck in RECEIVED / FACTS_READY / PROPOSED -> resume `process`
+2. workflow_v2 tickets stuck in RECEIVED / FACTS_READY / PROPOSED -> resume `process`
+   (baseline_v1 tickets have no state machine and are never resumed, SPEC §9.3)
 3. current items AUTO_APPROVED / APPROVED -> execute their live grant (expired grants are
    recycled: STALE + re-gate), STALE items -> re-gate
 4. due outbox rows -> dispatch (side effects only; money is never re-run)
@@ -52,7 +53,7 @@ class Sweeper:
         stages = (TicketState.RECEIVED, TicketState.FACTS_READY, TicketState.PROPOSED)
         stuck = conn.execute(
             f"SELECT id FROM tickets WHERE state IN ({','.join('?' * len(stages))})"  # noqa: S608
-            " AND updated_at <= ? ORDER BY created_at, id",
+            " AND mode = 'workflow_v2' AND updated_at <= ? ORDER BY created_at, id",
             (*[s.value for s in stages], cutoff),
         ).fetchall()
         for row in stuck:

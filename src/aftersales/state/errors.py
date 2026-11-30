@@ -62,3 +62,10 @@ class InvalidModificationError(ServiceError):
 class ModeNotSupportedError(ServiceError):
     http_status = 501
     code = "MODE_NOT_IMPLEMENTED"
+
+
+class ModeMismatchError(ServiceError):
+    """The request's mode differs from the mode the ticket was created with."""
+
+    http_status = 409
+    code = "MODE_MISMATCH"
