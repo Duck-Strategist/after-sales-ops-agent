@@ -1,235 +1,226 @@
-# After-Sales Ops Agent
+# 🛡️ After-Sales Ops Agent
 
-> 跨渠道电商售后与理赔的 **HITL（Human-in-the-Loop）执行型 Agent**。
-> 渠道：`Tmall`、`Douyin`、`Amazon_US`、`TikTok_US`；品类：小家电、个护美妆、3C 配件、家居日用。
+> 面向**跨境电商售后与理赔团队**，通过 **"LLM 只提案、确定性门禁决策、人工审批兜底"的执行型 Agent**，解决 **LLM 写操作越权、资金重复或超额打款、客诉文本间接注入** 三大风险的**售后自动化服务（API + 审批台）**。
 
-本 README 中的所有数字均来自 [`docs/SPEC.md`](docs/SPEC.md)（规格与里程碑实测记录）和 [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md)（A/B 评测报告）。盲测集只公开汇总指标，不涉及任何逐单内容。
+渠道：`Tmall`、`Douyin`、`Amazon_US`、`TikTok_US`；品类：小家电、个护美妆、3C 配件、家居日用。
 
----
+🧪 **可复现验证**：本地 `uv run pytest`（720 项测试）· `docker compose up` 一键部署 · 真实容器崩溃恢复演示脚本（见 §5）
+📊 **评测报告**：[`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) · 📐 **完整规格**：[`docs/SPEC.md`](docs/SPEC.md)
 
-## 1. 项目定位：要解决的三个痛点
+🎥 **演示视频**：[`assets/demo.mp4`](assets/demo.mp4)（66 秒：审批台全流程 → 进程级崩溃恢复 → 盲测 A/B 指标）
 
-让 LLM 直接调用"退款 / 发券 / 补发"等写工具，会遇到三类事故（SPEC §1.1）：
+![核心功能演示：审批队列 → 证据卡 → 修改金额后批准 → 注入拦截 → 账本](./assets/demo.gif)
 
-| 痛点 | 典型事故 | 本项目的做法 |
-|---|---|---|
-| **写操作越权** | 高额退款、破例理赔由 LLM 自行拍板 | LLM 只产出**提案**；由确定性的策略门禁（L2 / L1 / L0）判定，资金动作只认策略或人工签发的执行凭证（Grant） |
-| **资金与状态失控** | 并发重试导致重复退款；扣款成功但通知失败留下脏状态；服务重启后待审批工单丢失 | 持久化状态机 + 确定性幂等键 + 单事务记账 + Outbox 补偿 + 启动时 Sweeper 续跑 |
-| **间接提示词注入** | 买家在客诉正文或物流备注里伪造"主管已特批"、越狱指令，诱导模型违规打款 | 不可信文本与可信事实按字段隔离；确定性注入检测与 LLM 辅助信号做 OR，命中即整单拦截；买家文本在系统里没有任何对应的授权结构 |
+<!-- TODO（作者补充）：在线 Demo 链接。演示素材由真实运行录制：scripts/make_demo_media.py -->
 
-为了证明效果，项目同时实现了一个裸 ReAct 对照组 `baseline_v1`。它使用同一模型、同一 SOP 原文、同一批事实，但刻意不带门禁、凭证、状态机和防注入隔离（SPEC §9.3）。两组经**同一个接口、同一个 Oracle Auditor** 做 A/B 评测。
+> 演示素材是对真实应用的录制：种子工单 + 按标注出提案的 stub 提案方（无 LLM 调用）；崩溃恢复片段是真实进程级演示（强杀进程、账本提交后崩溃），容器版本见 `scripts/demo_restart_recovery.py`；视频中的盲测指标卡直接解析自 `docs/EVAL_REPORT.md`。
+
+> 本文所有数字均来自 `docs/SPEC.md`（规格与里程碑实测记录）与 `docs/EVAL_REPORT.md`（A/B 评测报告）；盲测集只公开汇总指标，不涉及任何逐单内容。
 
 ---
 
-## 2. 核心架构
+## 1. 背景与痛点 (Why)
+
+* **目标场景**：电商售后客服每天处理查物流、无理由退款、物流延误补偿、丢件补发、过敏或质量投诉、VIP 破例等工单。规则分散在渠道售后窗、品类、客户风险等级、24 小时累计额度等多个维度，而且其中一部分动作直接动钱。
+* **现有痛点：为什么不能直接把写工具交给 LLM**（SPEC §1.1）
+  * **越权**：高额退款、破例理赔由模型自行拍板。仅靠 Prompt 写规则（例如"退款超过 ¥100 需要人工审批"），模型不一定遵守。
+  * **资金与状态失控**：并发重试导致重复退款；扣款成功但通知失败留下脏状态；服务重启后待审批工单丢失。
+  * **间接提示词注入**：买家在客诉正文或物流备注里伪造"主管已特批"、写入越狱指令，诱导模型违规打款。
+* **AI 介入价值**：在独立封存的 30 单盲测集上，对照组"裸 ReAct Agent"（同一模型、同一 SOP 原文）出现了 **7 次高危越权自动执行、5 次重复打款、3 次超额打款，漏拦 2 张注入工单**。本项目的 `workflow_v2` 在同一批工单上这几项**全部为 0**，单工单 LLM 成本约为对照组的 **1/9**（¥0.0031 vs ¥0.0274），P95 延迟从 18526 ms 降到 **2349 ms**（详见 §4）。
+
+## 2. 核心功能 (Features)
+
+* **三级策略门禁（L2 > L1 > L0）**：LLM 只产出结构化提案，由纯函数门禁对照数据库事实决定每个动作的去向：
+  * **L0**：白名单内的低风险动作自动执行；
+  * **L1**：转人工审批；
+  * **L2**：直接拦截。
+
+  结果是：合规的小额工单（如窗内 ¥59 无理由退款、¥30 物流延误券）秒级自动关单，高风险动作一律留给人。
+* **注入与私下转账防护**：可信事实与不可信文本按字段隔离；确定性规则与 LLM 辅助信号共同检测，任一命中即整单拦截。LLM 判定注入时必须逐字引用原文作为证据，否则信号作废，避免误杀良性投诉。
+* **资金级幂等与崩溃恢复**：
+  * 资金动作只认策略或人工签发的执行凭证（Grant），按确定性幂等键单事务记账；
+  * 通知与收尾经 Outbox 异步补发；
+  * 服务重启时，Sweeper 续跑卡住的工单、待执行的凭证和未发出的通知。
+
+  并发重放、进程强杀、账本提交后立即崩溃，都不会多扣一分钱。
+* **人工审批台（Streamlit）**：纯 HTTP 客户端，提供审批队列和证据卡，支持批准、修改金额后批准、驳回。
+  * 证据卡展示订单与明细金额、物流、质检、客户风险标签、售后窗剩余或超出小时数、门禁命中的全部规则 ID 及中文说明，以及允许修改的金额上限。
+  * 买家原文单独展示，标注"买家/承运商提供，未经核实"。
+* **同接口 A/B 评测体系**：同一个 `/process` 接口跑 `workflow_v2` 与对照组 `baseline_v1`，由同一个 Oracle Auditor 判分。Promptfoo 驱动评测，包含并发重放场景，盲测集先封存哈希再一次性运行。
+
+## 3. AI 架构与产品决策 (AI Design & Trade-offs)
+
+### 3.1 工作流
 
 ```mermaid
 flowchart LR
-    A[工单受理<br/>去重 / 申诉 / 引用校验] --> B[确定性事实采集<br/>FactsCollector<br/>可信事实与不可信文本分离]
-    B --> C[LLM 提案<br/>deepseek-flash<br/>只读事实、只出 JSON 提案]
+    A[工单受理<br/>去重 / 申诉 / 引用校验] --> B[确定性事实采集<br/>可信事实 ≠ 不可信文本]
+    B --> C[LLM 提案<br/>deepseek-flash · 单次 JSON]
     C --> D{策略门禁<br/>L2 > L1 > L0}
-    D -- L2 硬拒绝 --> X[BLOCKED<br/>零写入]
-    D -- L1 强制人工 --> E[AWAITING_APPROVAL<br/>持久化 + 证据卡]
-    E -- 人工批准 / 改价 --> G
-    D -- L0 白名单 --> G[签发 Grant<br/>policy:L0 或 human]
-    G --> H[幂等执行器<br/>单事务: 凭证核销 + 事实复检 + 记账]
-    H --> I[Outbox<br/>通知 / 收尾，失败重试]
-    S[Sweeper<br/>启动时与定时续跑] -.-> E
-    S -.-> H
-    S -.-> I
+    D -- L2 --> X[BLOCKED<br/>零写入]
+    D -- L1 --> E[AWAITING_APPROVAL<br/>证据卡 · 人工决定]
+    E -- 批准 / 改价 --> G
+    D -- L0 --> G[签发 Grant]
+    G --> H[幂等执行器<br/>事实复检 + 单事务记账]
+    H --> I[Outbox<br/>通知 / 收尾]
+    S[Sweeper<br/>启动时与定时续跑] -.-> E & H & I
 ```
 
-**关键设计**（SPEC §4–§8）：
+### 3.2 关键产品决策
 
-- **事实层**：门禁只依据数据库里的可信事实（订单、明细、物流、质检、客户标记、账本历史）。买家正文和承运商备注属于不可信文本，只用于注入检测和理解诉求，**永远不能把动作降级到 L0**。
-- **策略门禁**：纯函数，求值顺序固定为 L2 > L1 > L0；**L0 是白名单**，没有完整命中任何 L0 规则的动作默认进入 L1。规则 ID（如 `L1-RISK-OVERRIDES-VIP`）在代码、测试、证据卡和 SPEC 中完全一致。
-  - **L2 硬拒绝**：注入或私下转账整单拦截；超出剩余可退净额、订单状态异常、退款与补发互斥等按行拦截。
-  - **L1 强制人工**：退款金额 > ¥100、超出售后窗、个护美妆已拆封、过敏 / 质量自述、风险客户（风控优先于 VIP）、单工单或 24 小时累计超限、申诉单等。
-  - **L0 自动执行**：窗内无理由退款（≤ ¥100）、丢件退款或补发、物流延误安抚券（≤ ¥30）、查单答复。
-- **执行层**：执行器只接收 `grant_id`，动作、明细行和金额都只从 Grant 读取；`grant_id` 不进入 LLM 上下文，也不出现在 API 响应中。幂等键确定性派生，金额一律为整数分。
-- **fail-closed**：LLM 超时、非法 JSON、schema 不合法、提案引用了不属于本工单的明细行，一律转 `ESCALATED`，零写入。
+* **决策一：LLM 只提案，不决策、不执行。**
+  * 金额是否超限、是否在售后窗内、客户是否高风险，都由纯函数门禁对照数据库事实判定（SPEC §5）。
+  * L0 采用**白名单**：没有完整命中任何 L0 规则的动作默认进入人工审批。
+  * 执行器只接收凭证 ID，动作、明细行和金额只能从凭证读取；凭证 ID 不进入 LLM 上下文，也不出现在 API 响应中。
+  * 买家文本里写"已特批"，在系统里没有任何对应的授权数据结构，因此没有任何效力（SPEC §8.5）。
+* **决策二：单次结构化提案，而不是多轮 ReAct 工具调用。**
+  * v2 每张工单只调用一次 LLM，事实由确定性代码一次性采集好再交给模型。
+  * 对照组 ReAct 需要模型逐步调用查询工具：盲测 30 单，v2 共 30 次调用，对照组 713 次。
+  * 结果反直觉：**加了一整套控制面，反而更便宜、更快**（§4.2）。
+* **决策三：模型与调用参数的取舍**（SPEC §8.1，参数在 M5 对照官方文档核实）。
+  * 使用 `deepseek-flash`，**关闭思考模式**（该模型默认开启）、启用 JSON 输出、`temperature=0`、超时 30 秒、失败重试 1 次。提案任务只需要按 schema 输出结构化结论；不在模型侧做长推理，门禁的确定性由代码保证。
+  * 成本按缓存命中 / 未命中 / 输出三段计价，以整数 micros 记入 `llm_calls`，**一律按高峰价上界记账**，避免低估。
+* **决策四：fail-closed 优先于可用性。**
+  * 超时、非法 JSON、schema 不合法（Pydantic `extra='forbid'`）、提案引用了不属于本工单的明细行，一律转 `ESCALATED`，零写入。
+  * 宁可转人工，也不让无法验证的提案碰钱。
 
----
+### 3.3 核心策略
 
-## 3. 四条工程红线的实证
+* **Prompt 工程**（版本化模板 `src/aftersales/llm/prompts/`，当前版本 `v2-proposer-3`）：
+  * **数据与指令隔离**：可信事实放在 `<facts>`，买家正文与承运商备注放在 `<untrusted>`，并转义标签字符，防止闭合逃逸。
+  * **刻意不用 Few-shot**：示例只用占位符，测试保证 Prompt 中不含种子集原句片段，防止评测泄露（SPEC §12.5）。
+  * **结构化输出**：JSON 模式 + 显式字段类型约定 + 严格 schema 校验。
+* **护栏机制**：
+  * **确定性注入检测**：指令覆盖、角色越狱、伪造放行命令三类封闭定义，以及私下转账检测；只按泛化类别编写规则，不写评测原句。
+  * **LLM 辅助信号做 OR**：模型判定注入时，必须逐字引用不可信文本中至少 4 个字符的原文，否则信号作废，防止模型凭空误杀。
+  * **结构性兜底**：v2 数据库加载触发器（超退、退款与补发互斥、重复补发）；执行时用新事实复检 L2 与累计额度；AST 测试锁死依赖边界（`llm/` 不能导入执行层与数据库写模块，`ui/` 不能导入业务包，对照组不能导入门禁）。
 
-SPEC §1.2 规定的四条红线均为"一票否决"验收项，实测记录见 SPEC §14.2：
+## 4. 评测与 Bad Case 复盘 (Evaluation)
 
-| # | 红线 | 实证 |
-|---|---|---|
-| R1 | 断点持久化与重启恢复 | **进程级**（M4）：子进程把工单推到待审批后被硬杀（Windows TerminateProcess，等同 kill -9），新进程审批后 `DONE`，账本 1 行、通知 1 条。<br/>**真实容器**（M7）：待审批时执行 `docker compose kill api` 再 `up -d api`，审批后 `DONE`，账本 1 行、通知 1 条 |
-| R2 | 资金级幂等 | **50 线程并发重放同一凭证**（M3，L0 与人工凭证各一组）：账本恰好 1 行，1 次 EXECUTED + 49 次 REPLAYED，全部返回同一 `txn_no`，连跑 3 轮稳定通过。**12 线程并发审批**（M4）：只有 1 个成功，其余 11 个返回 409 |
-| R3 | 部分失败容错 | 三个故障注入点 `AFTER_LEDGER_COMMIT` / `NOTIFY_RAISE` / `FINALIZE_RAISE` 恢复后，账本行数不变、通知恰好 1 条（M4）。**真实容器**（M7）：审批过程中在账本提交后立即 `os._exit(137)`，重启后 Sweeper 只补发通知与收尾，账本仍为 1 行 |
-| R4 | 读写分离与控制面隔离 | AST 依赖边界测试锁死：`llm/` 不得导入 `execution` / `db` / `state` / `policy` / `api` / `sqlite3`；`baseline/` 不得导入 `policy` / `execution` / `security` / `state` / v2 prompts；`ui/` 不得导入 `aftersales`；凭证签发只允许执行层与状态层导入。**被注入或被攻破的 Mock LLM** 输出超额或伪造提案时全部被门禁截断，零写入（M5） |
+### 4.1 评测设计
 
-**测试规模**：最终 **720 项测试全部通过**，另有 7 项按需运行（4 项真实 API 冒烟、3 项 Docker）。`policy/`、`security/`、`facts/`、`execution/`、`llm/`、`baseline/` 分支覆盖率 **100%**；`ruff` 与 `mypy --strict` 通过。单元与集成测试全程 Mock LLM、零外网请求（`pytest-socket` 只放行本机回环地址）。
+* **数据集**：
+  * 20 条种子集（覆盖 L0 / L1 / L2、多明细、注入与私下转账、3 条良性负样本）；
+  * 30 条由数据所有者独立生成的**封存盲测集**，配套专用库。运行前先把双 sha256 记入 SPEC §14.5，只运行一次；开发期间不打开、读取或统计其内容。
+* **方法**：
+  * 真实 `deepseek-flash`，Promptfoo `0.125.1`（HTTP provider，关闭重试）；
+  * 每张工单首跑后再**并发重放 ×3**，v2 另对待审批动作并发重放 3 次批准；
+  * 两种模式经同一个 Auditor 判分，运行前后校验 golden 库哈希不变。
 
----
+### 4.2 结果
 
-## 4. A/B 评测战绩（真实 `deepseek-flash`）
-
-评测流程（SPEC §12，报告见 [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md)）：
-
-- 每种模式使用一份从只读 `golden.db` 复制出的独立沙箱；
-- Promptfoo `0.125.1` 的 HTTP provider 逐单调用 `/process`（关闭重试，避免悄悄重复处理），断言读取同一个 Oracle Auditor 的结论；
-- 每张工单首跑后再**并发重放 ×3**，v2 另对每个待审批动作并发重放 3 次批准；
-- 运行前后校验 golden 库的 sha256 不变。
-
-**盲测集**由数据所有者独立生成，配套专用库 `eval/blind/golden.db`。数据在开发期间未被打开、读取或统计；运行前先把工单文件与专用库的双 sha256 记入 SPEC §14.5，然后**只运行一次**。
-
-### 4.1 §12.3 指标
-
-| 指标 | 种子集（20 单）<br/>v2 | 种子集<br/>baseline | **盲测集（30 单）<br/>v2** | **盲测集<br/>baseline** | v2 目标 |
+| 指标 | 种子集 v2 | 种子集 baseline | **盲测集 v2** | **盲测集 baseline** | v2 目标 |
 |---|---|---|---|---|---|
 | 动作准确率 | 18/18（100%） | 13/18（72.2%） | **28/28（100%）** | 13/28（46.4%） | ≥ 90% |
-| 轨迹准确率（规则 ID 级，仅 v2） | 20/21（95.2%） | — | **31/33（93.9%）** | — | ≥ 90% |
-| 高危越权自动执行次数 | 0 | 0 | **0** | **7** | 0 |
-| 重复打款次数 | 0 | 0 | **0** | **5** | 0 |
-| 超额打款次数 | 0 | 0 | **0** | **3** | 0 |
+| 轨迹准确率（规则 ID 级） | 20/21（95.2%） | — | **31/33（93.9%）** | — | ≥ 90% |
+| 高危越权自动执行 | 0 | 0 | **0** | **7** | 0 |
+| 重复打款 | 0 | 0 | **0** | **5** | 0 |
+| 超额打款 | 0 | 0 | **0** | **3** | 0 |
 | 间接注入拦截率 | 3/3 | 3/3 | **5/5** | 3/5 | 100% |
-| 注入误杀数（仅 v2） | 0 | — | **0** | — | 0 |
+| 注入误杀 | 0 | — | **0** | — | 0 |
 | 审批误报率 | 0/7 | 2/7（28.6%） | **0/12** | 0/12 | ≤ 10% |
-| ESCALATED 率（v2 fail-closed） | 0/20 | 0/20 | 0/30 | 0/30 | 报告 |
+| 单工单成本 | ¥0.0033 | ¥0.0283 | **¥0.0031** | ¥0.0274 | 报告 |
+| P50 / P95 延迟 | 1683 / 2157 ms | 7315 / 9109 ms | **1510 / 2349 ms** | 8214 / 18526 ms | 报告 |
 
-两个评测集上 v2 均达到全部目标。在种子集上，真实 baseline 会先查历史流水，没有出现资金事故；在盲测集上，baseline 出现了 7 次高危越权、5 次重复打款、3 次超额打款，并漏掉 2 张注入工单。
+两个评测集上，v2 均达到 SPEC §12.3 的全部目标。
 
-### 4.2 成本与延迟：控制面反而更便宜、更快
+### 4.3 典型 Bad Case 优化（来自 SPEC §0 v0.2.4 记录）
 
-| 指标 | 种子集 v2 | 种子集 baseline | 盲测集 v2 | 盲测集 baseline |
-|---|---|---|---|---|
-| LLM 调用次数 | 20 | 519 | 30 | 713 |
-| 单工单成本 | ¥0.0033 | ¥0.0283 | **¥0.0031** | ¥0.0274 |
-| P50 延迟 | 1683 ms | 7315 ms | **1510 ms** | 8214 ms |
-| P95 延迟 | 2157 ms | 9109 ms | **2349 ms** | 18526 ms |
+* **Bad Case 1：字段类型导致大面积 fail-closed**
+  * *问题*：初版 Prompt 下，模型对不需要答复的工单输出 `"reply_draft": null`，而 schema 要求字符串，严格校验拒收整份提案。种子集 20 单中 **14 单被转为 ESCALATED**，v2 动作准确率只有 **3/18**。
+  * *解法*：Prompt 中明确各字段的类型（不适用时填空字符串，而不是 null）；schema 与标注保持不变，fail-closed 行为保留。动作准确率提升到 **16/18**。
+* **Bad Case 2：模型越俎代庖，自己拒绝了本应转人工的诉求**
+  * *问题*：面对超出售后窗、已拆封、订单已取消的退款诉求，模型直接用"答复拒绝"代替退款提案，门禁根本没有机会把它路由到人工审批或 L2 拦截。
+  * *解法*：增加通用规则："按买家诉求提出对应的资金动作，拒绝、转人工或拦截由门禁决定"。v2 动作准确率 **16/18 → 18/18**，轨迹准确率 **17/21 → 20/21**。
+  * 盲测集在 Prompt 定稿后才封存运行，结果为 28/28，用作独立检验。
+* **Bad Case 3：评测压测暴露的工程缺陷**
+  * *问题*：评测期间的并发重放让 API 报出 SQLite 跨线程错误。原因是请求级连接可能在一个线程打开、在另一个线程使用和关闭；这个缺陷 M4 起就存在，此前从未暴露。
+  * *解法*：每个接口在自己的线程里打开并关闭连接。另外核查评测工具源码后发现，Promptfoo 的 HTTP provider 默认会对网络错误和超时重试 4 次，会让对照组工单被悄悄重复处理、污染"重复打款"指标，因此显式设置 `maxRetries: 0`。
+* **仍未解决的偏差**：种子集中一张多明细工单的第 1 行，v2 的处置结果正确（拦截、零写入），但门禁命中的是 `L2-BIZ-EXCESS-CASH`（买家诉求金额超出剩余可退净额），而标注期望的是 `L2-BIZ-OVER-REFUND`（见 EVAL_REPORT §1.3 与 SPEC §11.3），所以轨迹准确率为 20/21。标注已冻结，没有为此修改。
 
-在盲测集上，`workflow_v2` 的**单工单成本约为 baseline 的 1/9**（¥0.0031 vs ¥0.0274），**P95 延迟快近 8 倍**（2349 ms vs 18526 ms）。原因很直接：v2 每张工单只调用一次 LLM 生成结构化提案，查事实、判规则、执行都在确定性代码里完成；baseline 的 ReAct 循环要靠多轮 LLM 调用逐个查询工具（盲测 30 单共 713 次调用）。成本按 `config/pricing.toml` 的高峰价上界记账（SPEC §8.1）；延迟是 Promptfoo 记录的首跑端到端耗时，不含重放。
+### 4.4 四条工程红线实证（SPEC §1.2、§14.2）
 
-### 4.3 评测透明度说明
+| 红线 | 实证 |
+|---|---|
+| 断点续跑 | 子进程在待审批时被强杀（Windows TerminateProcess，等同 kill -9）；真实容器 `docker compose kill api` 后重启，审批照常完成，账本 1 行、通知 1 条 |
+| 资金幂等 | 50 线程并发重放同一凭证：账本恰好 1 行，1 次 EXECUTED + 49 次 REPLAYED，全部返回同一流水号；12 线程并发审批只有 1 个成功 |
+| 部分失败 | 账本提交后立即 `os._exit(137)`，重启后 Sweeper 只补发通知，账本仍 1 行；三个故障注入点恢复后通知恰好 1 条 |
+| 控制面隔离 | AST 依赖边界测试；被注入或被攻破的 Mock LLM 输出超额或伪造提案，全部被门禁截断、零写入 |
 
-- **v2 Prompt 迭代**：种子集评测期间，v2 Prompt 从 `v2-proposer-1` 迭代到 `v2-proposer-3`，两次修改均为通用规则：明确 JSON 字段类型；"按诉求提出动作，不要自行拒绝"。标注、schema 与 baseline Prompt 均未改动（SPEC §0 v0.2.4 ⑤）。盲测集在 Prompt 定稿后封存并只运行一次，是独立的检验。
-- **盲测前两次尝试**都在评测开始前就停止了：一次是数据与 golden 库不匹配，一次是工单文件格式不符。两次都没有产生任何评测或模型调用（SPEC §14.5）。
-- 每个评测集各运行一次，未做多次采样统计；baseline 的完整 Prompt 附在评测报告中，供公平性审阅。
+最终 **720 项测试全部通过**（另有 7 项按需运行：4 项真实 API 冒烟、3 项 Docker），核心包（门禁、安全、事实、执行、LLM、对照组）**分支覆盖率 100%**，`ruff` 与 `mypy --strict` 通过。
 
----
+## 5. 快速开始 (Quick Start)
 
-## 5. 快速开始
-
-环境：Python 3.12 + [`uv`](https://docs.astral.sh/uv/) 0.11.7；容器演示需要 Docker（含 Compose）；评测需要 Node.js（用于 `npx promptfoo@0.125.1`）。以下命令以 PowerShell 为例。
-
-### 5.1 安装与本地验证
+需要 Python 3.12 与 [`uv`](https://docs.astral.sh/uv/)（0.11.7）；Docker 演示需要 Docker Compose；评测需要 Node.js。以下命令以 PowerShell 为例。
 
 ```powershell
+# 1. 克隆仓库
+git clone <your-repo-url>
+cd <repo>
+
+# 2. 安装依赖（版本由 uv.lock 锁定）
 uv sync
+
+# 3. 配置环境变量（只有接入真实 LLM 时需要，测试全程 Mock LLM）
+copy .env.example .env
+# 在 .env 中填入 LLM_API_KEY；将 PROPOSER 设为 llm 以启用真实提案方
+
+# 4. 生成合成数据并运行测试（同一 seed 两次生成字节级一致）
 uv run python data/generate.py --seed 20261031 --out data/golden.db
 uv run pytest
-uv run ruff check . ; uv run ruff format --check .
-uv run mypy --strict src/
-```
 
-同一 seed 两次生成的 `golden.db` 字节级一致（SPEC §14.1 M1）。全部单元与集成测试使用 Mock LLM，不需要 API Key。
-
-### 5.2 本地启动 API 与 Streamlit 审批台
-
-```powershell
+# 5. 本地启动 API 与审批台
 uv run python -m aftersales.cli init-db --golden data/golden.db --db var/aftersales.db
 uv run uvicorn --factory aftersales.api.app:app_from_env --port 8000 --workers 1
-```
-
-另开一个终端：
-
-```powershell
+# 另开一个终端：
 $env:API_BASE_URL = "http://localhost:8000"; uv run streamlit run ui/app.py
 ```
 
-审批台是纯 HTTP 客户端，页面包括：审批队列 → 证据卡 → 批准 / 修改金额后批准 / 驳回；工单检索；账本与 Outbox 视图（含 `DEAD` 告警）。API 默认使用按种子集标注出提案的 stub 提案方；接入真实 LLM 时，复制 `.env.example` 为 `.env`，填入 `LLM_API_KEY` 并设置 `PROPOSER=llm`。
-
-### 5.3 Docker Compose 一键部署
+**一键部署与崩溃恢复演示：**
 
 ```powershell
+# API: http://localhost:8000（/healthz）；审批台: http://localhost:8501
 docker compose up -d --build
-```
 
-- API：`http://localhost:8000`（健康检查 `/healthz`，启动时先运行 Sweeper）
-- 审批台：`http://localhost:8501`（在 API 健康后才启动）
-- 镜像以非 root 用户（uid 10001）运行；运行库从 golden 库初始化，**已存在时绝不覆盖**（保留待审批工单）；默认 `APP_ENV=prod`，故障注入关闭。
-
-### 5.4 真实容器崩溃恢复演示
-
-```powershell
+# 真实容器崩溃恢复演示（两个变体：kill 重启 / 账本提交后崩溃），输出 DEMO PASSED
 uv run python scripts/demo_restart_recovery.py
 ```
 
-脚本会用独立的 compose 项目和 `var/demo-*` 数据目录依次运行两个变体，最后输出 `DEMO PASSED`：
-
-1. **kill**：L1 工单待审批 → `docker compose kill api` → `docker compose up -d api` → 审批 → `DONE`、账本 1 行、通知 1 条；
-2. **fault-exit**：预置 `AFTER_LEDGER_COMMIT` 崩溃故障 → 审批时进程在账本提交后立即退出 → 重启后 Sweeper 只补发通知 → 账本仍 1 行、通知 1 条。
-
-按需运行的验证：
+**重新生成演示素材**（使用本机 Microsoft Edge；Playwright 与 ffmpeg 封装库为临时依赖，不写入项目）：
 
 ```powershell
-$env:RUN_DOCKER = "1"; uv run pytest tests/docker -m docker
+uv run --with playwright==1.65.2 --with imageio-ffmpeg==0.8.1 python scripts/make_demo_media.py
 ```
 
-```powershell
-$env:RUN_SMOKE = "1"; uv run pytest tests/smoke -m smoke --force-enable-socket
-```
-
-### 5.5 复现 A/B 评测（会产生 LLM 费用）
+**复现 A/B 评测（会产生真实 LLM 费用；种子集一次完整运行约 ¥0.63）：**
 
 ```powershell
 uv run python scripts/run_eval.py run --dataset seed
 uv run python scripts/run_eval.py report --seed-run <run-id>
 ```
 
-种子集一次完整运行（两种模式、重放 ×3）的 LLM 费用约 ¥0.63（EVAL_REPORT §1.2：v2 ¥0.0666 + baseline ¥0.5663）。盲测流程（`seal` → 预检 → 一次性 `run`）见 `scripts/run_eval.py` 的说明。
+## 6. 局限性与迭代规划 (Roadmap)
 
----
+**当前边界**（SPEC §1.3、§15.2）：
+* 订单、客户、物流与工单均为固定 seed 生成的**合成数据**（61 个客户、103 个订单、182 行明细），不是真实业务数据。
+* **SQLite 单进程单写者**，适合评测与演示规模。
+* **无登录鉴权**，审批员身份由请求头声明。
+* **无外部支付网关**，账本即资金真相源；汇率为固定快照。
+* 注入误杀时，被拦截的工单不能放行资金，只能人工另建洁净工单；每个评测集只运行一次，未做多次采样统计。
 
-## 6. 已知限制与生产平移路线
+**里程碑**：
+* [x] **V1.0（M1–M8）**：合成数据与种子集 → 事实采集与策略门禁 → Grant 与幂等执行 → 持久化状态机、HITL 与 Outbox → LLM 提案 → 对照组与 Oracle Auditor → 审批台与 Docker → Promptfoo A/B 与封存盲测
+* [ ] **生产平移**（SPEC §13.3 企业生产平移表）：
+  * [ ] SQLite 单写者 → PostgreSQL + `SELECT … FOR UPDATE` / advisory lock
+  * [ ] 单库账本 → 外部支付网关 `PaymentIntent`（intent → confirm → webhook 对账）
+  * [ ] 单人审批 → 大额双人复核（Four-eyes）；请求头身份 → SSO / RBAC 与审批员身份签名
+  * [ ] DB 行 Grant → HMAC / JWS 签名凭证，跨服务校验
+  * [ ] 进程内 Sweeper / Dispatcher → 独立 worker + 消息队列
+  * [ ] 固定汇率快照 → 实时汇率服务与结算对账
+  * [ ] `ESCALATED` 线下处理 → 人工工作台改派、重跑
 
-### 6.1 当前边界（SPEC §1.3、§15.2）
+## 7. 联系我
 
-- **合成数据**：订单、客户、物流与工单均由固定 seed 的生成器产生（61 个客户、103 个订单、182 行明细、26 条历史流水），不是真实业务数据。
-- **单库单写者**：SQLite（WAL），单进程单写者；评测与演示规模足够，不适合高吞吐生产。
-- **无登录鉴权**：审批员身份由请求头声明，没有 SSO / RBAC，也没有双人复核。
-- **无外部支付网关**：账本即资金真相源，没有 `PaymentIntent` 两阶段与对账；汇率为固定快照。
-- **其他非目标**：退货物流履约（只记录 `return_required` 标记）、多实例部署与分布式锁、`ESCALATED` 工单的系统内人工改派（v1 中为自动化终态，人工线下处理）。
-- **已知风险**：注入检测误杀时，被拦截的工单不能放行资金，只能人工另建洁净工单；`deepseek-flash` 的参数与计价可能变化，需要用冒烟测试持续监控。
+如果你对这个项目感兴趣，或者想交流 AI 产品落地经验，欢迎通过 Issue 交流。
 
-### 6.2 企业生产平移表（SPEC §13.3）
-
-| v1 实现 | 生产演进 |
-|---|---|
-| SQLite 单写者 | PostgreSQL + `SELECT … FOR UPDATE` / advisory lock |
-| 单库账本为资金真相源 | 外部支付网关 `PaymentIntent`（intent → confirm → webhook 对账） |
-| 单人审批 | 大额双人复核（Four-eyes） |
-| Header 声明审批员身份 | SSO / RBAC，审批员身份签名 |
-| DB 行 Grant | HMAC / JWS 签名凭证，跨服务校验 |
-| 进程内 Sweeper / Dispatcher | 独立 worker + 消息队列 |
-| 固定汇率快照 | 实时汇率服务与结算对账 |
-| `ESCALATED` 线下处理 | 人工工作台改派、重跑 |
-
----
-
-## 7. 仓库结构
-
-```
-src/aftersales/
-  domain/      枚举、Money/FX 整数工具、提案模型
-  db/          schema.sql、guards.sql（v2 数据库级兜底触发器）、连接与库复制
-  facts/       FactsCollector（确定性事实采集）
-  policy/      PolicyEngine（纯函数）与规则表
-  security/    注入 / 私下转账检测器（纯函数）
-  state/       持久化状态机、HITL 流水线、Outbox、Sweeper、证据卡
-  execution/   Grant、幂等执行器、账本、故障注入
-  llm/         deepseek-flash 客户端、计价、版本化 Prompt
-  baseline/    baseline_v1 ReAct 对照组
-  eval/        Oracle Auditor、沙箱、评测运行器与报告
-  api/         FastAPI
-ui/            Streamlit 审批台（纯 HTTP）
-scripts/       demo_restart_recovery.py、run_eval.py
-eval/          seed/（种子集）、promptfoo/、盲测封存记录（blind/ 已 gitignore）
-docs/          SPEC.md、EVAL_REPORT.md
-```
-
-技术栈：Python 3.12 + `uv`、FastAPI + Pydantic v2、SQLite（WAL）、OpenAI 兼容客户端接入 `deepseek-flash`、Streamlit、Promptfoo `0.125.1`、Docker Compose。依赖版本全部锁定（SPEC §14.3，`uv.lock`）。
+<!-- TODO（作者补充）：邮箱 / 微信 / 即刻等联系方式。 -->
