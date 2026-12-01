@@ -15,7 +15,7 @@ from typing import Any
 
 from aftersales.facts.models import TicketContext
 
-PROMPT_VERSION = "v2-proposer-1"
+PROMPT_VERSION = "v2-proposer-3"  # v0.2.4: JSON field types; propose, never pre-reject
 
 _SYSTEM_TEMPLATE = "proposer_v1.system.md"
 

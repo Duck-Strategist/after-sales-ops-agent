@@ -1,0 +1,31 @@
+# Promptfoo A/B eval (SPEC §12). Run through scripts/run_eval.py, which copies this file
+# next to a generated tests.json and calls the pinned `npx promptfoo@0.125.1 eval`.
+# Each test processes one ticket over HTTP in one mode, then the JS assertion reads the
+# Oracle Auditor's verdict for that ticket. Retries are OFF (maxRetries: 0): a retried
+# POST /process would run a baseline ticket twice and corrupt the duplicate-payout metric.
+description: After-Sales Ops Agent — workflow_v2 vs baseline_v1
+
+prompts:
+  - "{{ticket_id}}"
+
+providers:
+  - id: https
+    label: aftersales-process
+    config:
+      url: "{{api_base}}/v1/tickets/{{ticket_id}}/process"
+      method: POST
+      headers:
+        Content-Type: application/json
+        X-Run-Id: "{{run_id}}"
+        X-Run-Mode: "{{mode}}"
+      body:
+        mode: "{{mode}}"
+      maxRetries: 0
+      transformResponse: json
+
+defaultTest:
+  assert:
+    - type: javascript
+      value: file://assert_audit.js
+
+tests: file://tests.json

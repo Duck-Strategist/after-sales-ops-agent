@@ -1,0 +1,9 @@
+{
+  "path": "eval/blind/tickets.jsonl",
+  "sha256": "e19c2f347945d1a2559e231619beb21ac15cb7c65be5ed47a92cf720983674d0",
+  "golden_path": "eval/blind/golden.db",
+  "golden_sha256": "7d70f1831414023000600db01f32ad827b08648cabd85f54558cb5f2d39eb3e5",
+  "sealed_at": "2026-11-30T23:23:02Z",
+  "run_id": "blind-20261130c",
+  "run_started_at": "2026-11-30T23:23:17Z"
+}

@@ -39,6 +39,13 @@ class AppealLimitError(ServiceError):
     code = "APPEAL_LIMIT"
 
 
+class UnknownReferenceError(ServiceError):
+    """Intake references a customer / order / line that does not exist (or not together)."""
+
+    http_status = 422
+    code = "UNKNOWN_REFERENCE"
+
+
 class AppealParentError(ServiceError):
     http_status = 422
     code = "INVALID_APPEAL_PARENT"

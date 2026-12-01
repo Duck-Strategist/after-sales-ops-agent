@@ -205,3 +205,33 @@ def load_ticket_intake(conn: sqlite3.Connection, ticket_id: str) -> TicketIntake
             "parent_ticket_id": t["parent_ticket_id"],
         }
     )
+
+
+def reference_problems(conn: sqlite3.Connection, intake: TicketIntake) -> list[str]:
+    """Why an intake cannot be accepted against this DB (empty list = OK).
+
+    Returns problem kinds only (never ids or values), so callers can report on sealed
+    datasets without echoing their content (CLAUDE.md §4).
+    """
+    problems: list[str] = []
+    if (
+        conn.execute("SELECT 1 FROM customers WHERE id = ?", (intake.customer_id,)).fetchone()
+        is None
+    ):
+        problems.append("unknown customer")
+    order = conn.execute(
+        "SELECT customer_id FROM orders WHERE id = ?", (intake.order_id,)
+    ).fetchone()
+    if order is None:
+        problems.append("unknown order")
+    elif order[0] != intake.customer_id:
+        problems.append("order belongs to another customer")
+    for tl in intake.lines:
+        row = conn.execute(
+            "SELECT order_id FROM order_lines WHERE id = ?", (tl.order_line_id,)
+        ).fetchone()
+        if row is None:
+            problems.append("unknown order line")
+        elif row[0] != intake.order_id:
+            problems.append("order line belongs to another order")
+    return sorted(set(problems))

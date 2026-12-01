@@ -23,7 +23,12 @@ from aftersales.execution import grants
 from aftersales.execution.errors import ExecutionError, GrantExpiredError
 from aftersales.execution.executor import ExecutionResult, Executor, Outcome
 from aftersales.execution.faults import NO_FAULTS, FaultInjector
-from aftersales.facts.collector import FactsCollector, FactsError, load_ticket_intake
+from aftersales.facts.collector import (
+    FactsCollector,
+    FactsError,
+    load_ticket_intake,
+    reference_problems,
+)
 from aftersales.facts.models import TicketContext, TrustedFacts
 from aftersales.policy.engine import (
     GateDecision,
@@ -50,6 +55,7 @@ from aftersales.state.errors import (
     NotFoundError,
     ReviewerLimitExceededError,
     TicketClosedError,
+    UnknownReferenceError,
     VersionConflictError,
 )
 from aftersales.state.machine import TICKET_TERMINAL, ItemEvent, ItemState, TicketState
@@ -169,6 +175,9 @@ class TicketService:
                     if existing["mode"] != mode:
                         raise ModeMismatchError(f"ticket was created as {existing['mode']}")
                     return CreateResult(existing["id"], existing["state"], True)
+                problems = reference_problems(conn, intake)
+                if problems:  # typed 422 instead of a FOREIGN KEY 500
+                    raise UnknownReferenceError(", ".join(problems))
                 if intake.parent_ticket_id is not None:
                     self._check_appeal(intake.parent_ticket_id)
                 conn.execute(

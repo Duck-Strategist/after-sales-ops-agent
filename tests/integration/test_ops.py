@@ -188,3 +188,12 @@ def test_clone_never_overwrites_and_leaves_no_temp(
     with pytest.raises(FileExistsError):
         _publish_no_overwrite(late, dst)
     assert dst.read_bytes() == b"first"
+
+
+def test_intake_with_unknown_references_is_422(c: TestClient, generated: GenerationResult) -> None:
+    t = json.loads(generated.seeds[1].ticket.model_dump_json())
+    t["order_id"] = "O-NOPE"
+    r = c.post("/v1/tickets", json={"ticket": t})
+    assert (r.status_code, r.json()["code"]) == (422, "UNKNOWN_REFERENCE")
+    assert "unknown order" in r.json()["message"]
+    assert c.get(f"/v1/tickets/{t['ticket_id']}").status_code == 404  # nothing written
