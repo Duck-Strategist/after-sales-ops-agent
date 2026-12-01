@@ -155,8 +155,8 @@ flowchart LR
 
 ```powershell
 # 1. 克隆仓库
-git clone <your-repo-url>
-cd <repo>
+git clone https://github.com/Duck-Strategist/after-sales-ops-agent.git
+cd after-sales-ops-agent
 
 # 2. 安装依赖（版本由 uv.lock 锁定）
 uv sync
